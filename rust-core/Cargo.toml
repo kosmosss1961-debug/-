@@ -1,0 +1,30 @@
+[package]
+name = "velox-tg-client"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+description = "Real native Rust + SIMD/ASM Telegram MTProto 2.0 client using grammers, SOCKS5 proxy routing, and instant media prefetch"
+
+[lib]
+name = "velox_tg_core"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "velox-tg"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[dependencies]
+anyhow = "1.0"
+bytes = "1.7"
+grammers-client = "0.7"
+grammers-mtsender = "0.7"
+grammers-session = "0.7"
+tokio = { version = "1.41", features = ["full"] }
+tokio-socks = "0.5"

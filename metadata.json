@@ -1,0 +1,6 @@
+{
+  "name": "VeloX — Telegram X Rust & ASM Mod",
+  "description": "Сверхбыстрый клиент в стиле Telegram X на базе Rust, машинного кода (SIMD/ASM) и WebAssembly с мгновенной загрузкой фото и видео, маршрутизацией звонков через внешний VPN/прокси и глубокой кастомизацией.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
