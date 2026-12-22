@@ -1,0 +1,58 @@
+name: strizh
+
+on:
+  push:
+    paths: ['strizh/**', '.github/workflows/strizh.yml']
+
+permissions:
+  contents: read
+  checks: write
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          & {
+            "== OS"; (Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version | Format-List | Out-String).Trim()
+            "== CPU/RAM"; (Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores | Format-List | Out-String).Trim()
+            "== rust"; rustup show; rustc -Vv; cargo -V
+            "== session"; (Get-Process -Id $PID).SessionId; query session 2>&1
+            Add-Type -AssemblyName System.Windows.Forms
+            "UserInteractive=$([Environment]::UserInteractive)"; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { "screen $($_.Bounds)" }
+            "== WebView2 runtime"
+            Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue | Select-Object pv,name | Format-List | Out-String
+            Get-ChildItem 'C:\Program Files (x86)\Microsoft\EdgeWebView\Application' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+            "== SDK"; Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+            "== versions on crates.io"
+            cargo new --quiet probe; Set-Location probe
+            cargo add --quiet serde@1 --features derive; cargo add --quiet serde_json@1; cargo add --quiet url@2
+            cargo add --quiet adblock --no-default-features --features embedded-domain-resolver,full-regex-handling
+            cargo add --quiet rusqlite --no-default-features --features bundled
+            cargo add --quiet webview2-com@0.39; cargo add --quiet windows@0.62; cargo add --quiet --build winresource; cargo add --quiet --build embed-resource
+            Get-Content Cargo.toml
+            cargo generate-lockfile
+            Get-Content Cargo.lock
+          } *>&1 | Out-File -Encoding utf8 logs/probe.txt
+          Get-Content logs/probe.txt
+      - name: Publish logs
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import glob, json, os, subprocess
+          sha = os.environ["GITHUB_SHA"]; repo = os.environ["GITHUB_REPOSITORY"]
+          for path in sorted(glob.glob("logs/*.txt")):
+              data = open(path, encoding="utf-8-sig", errors="replace").read()
+              parts = [data[i:i + 60000] for i in range(0, len(data), 60000)] or [""]
+              for n, part in enumerate(parts):
+                  body = {"name": f"log:{os.path.basename(path)}:{n}", "head_sha": sha, "status": "completed", "conclusion": "neutral",
+                          "output": {"title": path, "summary": f"part {n + 1}/{len(parts)}", "text": part}}
+                  subprocess.run(["gh", "api", f"repos/{repo}/check-runs", "--input", "-", "--silent"], input=json.dumps(body).encode(), check=True)
+          PY
