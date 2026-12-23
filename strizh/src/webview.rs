@@ -125,6 +125,7 @@ impl Browser {
         let bootstrap = darkmode::bootstrap_script(
             &self.settings.dark_mode,
             &self.settings.site_dark_exceptions,
+            &self.settings.page_bg,
         );
         for tab in &self.tabs {
             let wv = tab.webview.clone();
@@ -298,7 +299,8 @@ impl Browser {
             darkmode::DARKREADER_JS,
             darkmode::bootstrap_script(
                 &self.settings.dark_mode,
-                &self.settings.site_dark_exceptions
+                &self.settings.site_dark_exceptions,
+                &self.settings.page_bg
             )
         );
         let (tx, rx) = std::sync::mpsc::channel();

@@ -83,6 +83,7 @@ const CMD_PREV_TAB: u16 = 23;
 const CMD_MEMORY: u16 = 24;
 const CMD_TOGGLE_DARK: u16 = 25;
 const CMD_TOGGLE_ADBLOCK: u16 = 26;
+const CMD_CYCLE_ENGINE: u16 = 27; // смена поисковика (Ctrl+Shift+E)
 const CMD_ZOOM_LABEL: u16 = 199; // надпись масштаба (никогда не диспетчеризуется)
 
 // Идентификаторы элементов главного окна (>= 200)
@@ -96,6 +97,11 @@ const IDC_VIEWPORT: u16 = 212;
 const WM_EVENTS: u32 = WM_APP; // очередь событий WebView2
 const WM_FILTERS_UPDATED: u32 = WM_APP + 1; // фоновое обновление списков завершено
 const TIMER_UNLOAD: usize = 1;
+const TIMER_SPINNER: usize = 2; // анимация индикатора загрузки (140 мс)
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Пороги сторожа памяти: выше — спим фон, ниже — возвращаем обычный target.
+const MEM_WATCH_SUSPEND: u32 = 85;
+const MEM_WATCH_NORMAL: u32 = 70;
 
 // Идентификаторы элементов диалога «Настройки»
 const ID_SET_HOME: u16 = 402;
@@ -109,6 +115,22 @@ const SEARCH_PRESETS: [&str; 3] = [
     "https://duckduckgo.com/?q={q}",
 ];
 const SEARCH_ENGINE_NAMES: [&str; 4] = ["Google", "Яндекс", "DuckDuckGo", "Свой шаблон"];
+
+/// Минималистичные темы: имя + режим окна + акцент + фон страницы.
+struct ThemePreset {
+    name: &'static str,
+    theme: ThemeMode,
+    accent: &'static str,
+    page_bg: &'static str,
+}
+const THEME_PRESETS: [ThemePreset; 6] = [
+    ThemePreset { name: "Системная", theme: ThemeMode::System, accent: "#2f6fed", page_bg: "" },
+    ThemePreset { name: "Светлая", theme: ThemeMode::Light, accent: "#2f6fed", page_bg: "" },
+    ThemePreset { name: "Тёмная", theme: ThemeMode::Dark, accent: "#2f6fed", page_bg: "" },
+    ThemePreset { name: "Сепия", theme: ThemeMode::Light, accent: "#8a6d3b", page_bg: "#f4ead6" },
+    ThemePreset { name: "Ночь", theme: ThemeMode::Dark, accent: "#7c5cff", page_bg: "#12121a" },
+    ThemePreset { name: "Терминал", theme: ThemeMode::Dark, accent: "#22c55e", page_bg: "#0b120e" },
+];
 const ID_SET_THEME: u16 = 406;
 const ID_SET_DARKPAGE: u16 = 408;
 const ID_SET_ACCENT: u16 = 410;
@@ -122,13 +144,14 @@ const ID_SET_EXT: u16 = 422;
 const ID_SET_FOLDER: u16 = 424;
 const ID_SET_TB_BASE: u16 = 430; // 13 чеков: 430..442
 const ID_SET_HK_BASE: u16 = 444; // 8 пар: (444+2i метка, 445+2i поле)
-const ID_SET_FL_URL: u16 = 460;
-const ID_SET_FL_LIST: u16 = 461;
-const ID_SET_FL_ADD: u16 = 462;
-const ID_SET_FL_TOGGLE: u16 = 463;
-const ID_SET_FL_UPDATE: u16 = 464;
-const ID_SET_FL_DEL: u16 = 465;
-const ID_SET_FL_UPDALL: u16 = 467;
+// Списки фильтров сдвинуты: 460..461 заняты 9-й строкой горячих клавиш.
+const ID_SET_FL_URL: u16 = 480;
+const ID_SET_FL_LIST: u16 = 481;
+const ID_SET_FL_ADD: u16 = 482;
+const ID_SET_FL_TOGGLE: u16 = 483;
+const ID_SET_FL_UPDATE: u16 = 484;
+const ID_SET_FL_DEL: u16 = 485;
+const ID_SET_FL_UPDALL: u16 = 487;
 const ID_SET_OK: u16 = 470;
 const ID_SET_RESET: u16 = 471;
 const ID_SET_EXPORT: u16 = 472;
@@ -601,6 +624,8 @@ struct App {
     accent: COLORREF,
     accent_brush: HBRUSH,
     data_path: PathBuf,
+    /// Кадр анимации загрузки в статус-баре.
+    spinner_frame: usize,
 }
 
 unsafe fn app_mut(hwnd: HWND) -> Option<&'static mut App> {
@@ -623,6 +648,7 @@ fn build_accel(s: &Settings) -> Option<HACCEL> {
         (CMD_ZOOM_IN, h.zoom_in.as_str()),
         (CMD_ZOOM_OUT, h.zoom_out.as_str()),
         (CMD_ZOOM_RESET, h.zoom_reset.as_str()),
+        (CMD_CYCLE_ENGINE, h.cycle_engine.as_str()),
         (CMD_BACK, "Alt+Left"),
         (CMD_FORWARD, "Alt+Right"),
         (CMD_HOME, "Alt+Home"),
@@ -959,10 +985,15 @@ impl App {
         };
         let z = self.zoom.get(&self.browser.active).copied().unwrap_or(1.0);
         let hint = self.status_hint.clone().unwrap_or_default();
+        let loading = tab.map(|t| t.loading).unwrap_or(false);
         let mut text = format!(
             "{host} · масштаб {}% · заблокировано: {blocked}",
             (z * 100.0).round() as i64
         );
+        if loading {
+            text.insert_str(0, SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()]);
+            text.insert(0, ' ');
+        }
         if !hint.is_empty() {
             text.push_str(" · ");
             text.push_str(&hint);
@@ -1107,8 +1138,26 @@ impl App {
             CMD_MEMORY => self.show_memory(),
             CMD_TOGGLE_DARK => self.toggle_site_dark(),
             CMD_TOGGLE_ADBLOCK => self.toggle_site_adblock(),
+            CMD_CYCLE_ENGINE => self.cycle_search_engine(),
             _ => {}
         }
+    }
+
+    /// Ctrl+Shift+E: Google → Яндекс → DuckDuckGo → Google…
+    fn cycle_search_engine(&mut self) {
+        let cur = SEARCH_PRESETS
+            .iter()
+            .position(|p| *p == self.settings.search_template.as_str())
+            .unwrap_or(SEARCH_PRESETS.len());
+        let next = if cur >= SEARCH_PRESETS.len() {
+            0
+        } else {
+            (cur + 1) % SEARCH_PRESETS.len()
+        };
+        self.settings.search_template = SEARCH_PRESETS[next].to_string();
+        self.persist_settings();
+        self.status_hint = Some(format!("Поиск: {}", SEARCH_ENGINE_NAMES[next]));
+        self.update_status();
     }
 
     fn navigate(&mut self, url: &str) {
@@ -1234,6 +1283,13 @@ impl App {
         self.last_active.insert(id, Instant::now());
         self.sync_tab_zoom(id);
         self.refresh_tab_views();
+        // Вкладка уже грузится — продолжаем анимацию индикатора.
+        if self.browser.active_tab().map(|t| t.loading).unwrap_or(false) {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_SPINNER, 140, None);
+            }
+            self.update_status();
+        }
     }
 
     fn cycle_tab(&mut self, delta: i32) {
@@ -1360,7 +1416,8 @@ impl App {
 
     fn update_timer(&mut self) {
         unsafe {
-            if self.settings.unload_inactive_tabs {
+            // Таймер крутит выгрузку по времени И сторож памяти.
+            if self.settings.unload_inactive_tabs || self.settings.suspend_inactive_tabs {
                 let _ = SetTimer(Some(self.hwnd), TIMER_UNLOAD, 60_000, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), TIMER_UNLOAD);
@@ -1369,27 +1426,63 @@ impl App {
     }
 
     fn unload_idle_tabs(&mut self) {
-        if !self.settings.unload_inactive_tabs {
+        if !self.settings.unload_inactive_tabs && !self.settings.suspend_inactive_tabs {
             return;
         }
-        let idle = Duration::from_secs(self.settings.unload_after_minutes as u64 * 60);
         let active = self.browser.active;
-        let now = Instant::now();
-        let stale: Vec<TabId> = self
-            .browser
-            .tabs
-            .iter()
-            .filter(|t| t.id != active && !t.suspended)
-            .filter(|t| {
-                self.last_active
-                    .get(&t.id)
-                    .map(|i| now.duration_since(*i) >= idle)
-                    .unwrap_or(false)
-            })
-            .map(|t| t.id)
-            .collect();
-        for id in stale {
-            let _ = self.browser.suspend_tab(id);
+
+        // 1. По таймеру: неактивные вкладки уходят в suspend.
+        if self.settings.unload_inactive_tabs {
+            let idle = Duration::from_secs(self.settings.unload_after_minutes as u64 * 60);
+            let now = Instant::now();
+            let stale: Vec<TabId> = self
+                .browser
+                .tabs
+                .iter()
+                .filter(|t| t.id != active && !t.suspended)
+                .filter(|t| {
+                    self.last_active
+                        .get(&t.id)
+                        .map(|i| now.duration_since(*i) >= idle)
+                        .unwrap_or(false)
+                })
+                .map(|t| t.id)
+                .collect();
+            for id in stale {
+                let _ = self.browser.suspend_tab(id);
+            }
+        }
+
+        // 2. Сторож памяти: компьютер перегружен — фон спит немедленно.
+        if self.settings.suspend_inactive_tabs {
+            if let Some(load) = mem::memory_load_percent() {
+                if load >= MEM_WATCH_SUSPEND {
+                    let bg: Vec<TabId> = self
+                        .browser
+                        .tabs
+                        .iter()
+                        .filter(|t| t.id != active && !t.suspended)
+                        .map(|t| t.id)
+                        .collect();
+                    if !bg.is_empty() {
+                        for id in bg {
+                            let _ = self.browser.suspend_tab(id);
+                            self.browser.set_memory_target_low(id, true);
+                        }
+                        self.status_hint = Some(format!(
+                            "память {load}% — {} фон. вкладок выгружено",
+                            self.browser.tabs.iter().filter(|t| t.suspended).count()
+                        ));
+                        self.update_status();
+                    }
+                } else if load < MEM_WATCH_NORMAL {
+                    for t in &self.browser.tabs {
+                        if t.suspended {
+                            self.browser.set_memory_target_low(t.id, false);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1471,6 +1564,10 @@ impl App {
                 self.last_active.insert(id, Instant::now());
                 if id == self.browser.active {
                     self.status_hint = Some("Загрузка…".into());
+                    // Анимация: пульсирующий индикатор в статус-баре.
+                    unsafe {
+                        let _ = SetTimer(Some(self.hwnd), TIMER_SPINNER, 140, None);
+                    }
                     self.update_nav_buttons();
                     self.update_status();
                 }
@@ -1500,6 +1597,10 @@ impl App {
                     }
                 }
                 if id == self.browser.active {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_SPINNER);
+                    }
+                    self.spinner_frame = 0;
                     self.status_hint = None;
                     self.update_nav_buttons();
                     self.update_status();
@@ -1647,6 +1748,23 @@ unsafe extern "system" fn main_wnd_proc(
             if wparam.0 == TIMER_UNLOAD {
                 if let Some(app) = app_mut(hwnd) {
                     app.unload_idle_tabs();
+                }
+            } else if wparam.0 == TIMER_SPINNER {
+                if let Some(app) = app_mut(hwnd) {
+                    let loading = app
+                        .browser
+                        .active_tab()
+                        .map(|t| t.loading)
+                        .unwrap_or(false);
+                    if loading {
+                        app.spinner_frame = (app.spinner_frame + 1) % SPINNER_FRAMES.len();
+                        app.update_status();
+                    } else {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_SPINNER);
+                        }
+                        app.spinner_frame = 0;
+                    }
                 }
             }
             LRESULT(0)
@@ -1815,7 +1933,7 @@ struct SettingsState {
     list_url: HWND,
     list_hwnd: HWND,
     checks: Vec<(u16, HWND)>,
-    hotkeys: [HWND; 8],
+    hotkeys: [HWND; 9],
     lists: Vec<FilterList>,
 }
 
@@ -1900,9 +2018,9 @@ impl SettingsState {
             220,
             true,
         );
-        combo_add(self.theme, "Системная");
-        combo_add(self.theme, "Светлая");
-        combo_add(self.theme, "Тёмная");
+        for p in THEME_PRESETS {
+            combo_add(self.theme, p.name);
+        }
 
         lbl(16, 98, 220, "Тёмный режим страниц:");
         self.darkpage = ctrl(
@@ -2043,7 +2161,7 @@ impl SettingsState {
             self.checks.push((id, h));
         }
 
-        // Горячие клавиши
+        // Горячие клавиши (9 строк: 5 слева + 4 справа)
         ctrl(
             dlg,
             w!("BUTTON"),
@@ -2054,10 +2172,10 @@ impl SettingsState {
             16,
             438,
             772,
-            116,
+            140,
             true,
         );
-        const HK: [&str; 8] = [
+        const HK: [&str; 9] = [
             "Новая вкладка",
             "Закрыть вкладку",
             "Обновить",
@@ -2066,10 +2184,11 @@ impl SettingsState {
             "Масштаб +",
             "Масштаб −",
             "Масштаб 0",
+            "Смена поисковика",
         ];
         for (i, name) in HK.iter().enumerate() {
-            let col = (i / 4) as i32;
-            let row = (i % 4) as i32;
+            let col = (i / 5) as i32;
+            let row = (i % 5) as i32;
             let x_lbl = 28 + col * 372;
             let x_ed = x_lbl + 148;
             let y = 460 + row * 24;
@@ -2090,7 +2209,7 @@ impl SettingsState {
             self.hotkeys[i] = ed;
         }
 
-        // Списки фильтров
+        // Списки фильтров (сдвинуты на 24 px из-за 9-й строки горячих клавиш)
         ctrl(
             dlg,
             w!("BUTTON"),
@@ -2099,7 +2218,7 @@ impl SettingsState {
             WINDOW_STYLE(BS_GROUPBOX as u32),
             Default::default(),
             16,
-            562,
+            586,
             772,
             148,
             true,
@@ -2112,7 +2231,7 @@ impl SettingsState {
             WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             WS_EX_CLIENTEDGE,
             28,
-            584,
+            608,
             744,
             22,
             true,
@@ -2130,7 +2249,7 @@ impl SettingsState {
                 | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
             Default::default(),
             28,
-            610,
+            634,
             744,
             62,
             true,
@@ -2144,7 +2263,7 @@ impl SettingsState {
                 WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 Default::default(),
                 x,
-                676,
+                700,
                 108,
                 24,
                 true,
@@ -2209,14 +2328,19 @@ impl SettingsState {
         combo_select(self.engine, eng);
         set_text(self.folder, &s.download_folder);
         set_text(self.minutes, &s.unload_after_minutes.to_string());
-        combo_select(
-            self.theme,
-            match s.theme {
-                ThemeMode::System => 0,
-                ThemeMode::Light => 1,
-                ThemeMode::Dark => 2,
-            },
-        );
+        // Тема: сначала ищем точное совпадение пресета (режим+акцент+фон),
+        // иначе — по режиму окна (пользовательские акцент/фон сохраняются).
+        let preset = THEME_PRESETS.iter().position(|p| {
+            p.theme == s.theme
+                && p.accent.eq_ignore_ascii_case(&s.accent_color)
+                && p.page_bg == s.page_bg.as_str()
+        });
+        let theme_idx = preset.unwrap_or(match s.theme {
+            ThemeMode::System => 0,
+            ThemeMode::Light => 1,
+            ThemeMode::Dark => 2,
+        });
+        combo_select(self.theme, theme_idx);
         combo_select(
             self.darkpage,
             match s.dark_mode {
@@ -2266,7 +2390,7 @@ impl SettingsState {
             set_check(*h, on);
         }
 
-        let hk: [&String; 8] = [
+        let hk: [&String; 9] = [
             &s.hotkeys.new_tab,
             &s.hotkeys.close_tab,
             &s.hotkeys.reload,
@@ -2275,6 +2399,7 @@ impl SettingsState {
             &s.hotkeys.zoom_in,
             &s.hotkeys.zoom_out,
             &s.hotkeys.zoom_reset,
+            &s.hotkeys.cycle_engine,
         ];
         for (i, h) in self.hotkeys.iter().enumerate() {
             set_text(*h, hk[i]);
@@ -2291,11 +2416,29 @@ impl SettingsState {
         };
         s.download_folder = get_text(self.folder);
         s.unload_after_minutes = get_text(self.minutes).trim().parse().unwrap_or(30);
-        s.theme = match combo_sel(self.theme) {
-            Some(1) => ThemeMode::Light,
-            Some(2) => ThemeMode::Dark,
-            _ => ThemeMode::System,
-        };
+        // Пресеты «Сепия/Ночь/Терминал» задают режим+акцент+фон целиком;
+        // базовые (Системная/Светлая/Тёмная) меняют только режим и фон,
+        // пользовательский акцент при этом не сбрасывается.
+        match combo_sel(self.theme) {
+            Some(i) if i >= 3 => {
+                let p = &THEME_PRESETS[i];
+                s.theme = p.theme.clone();
+                s.accent_color = p.accent.to_string();
+                s.page_bg = p.page_bg.to_string();
+            }
+            Some(1) => {
+                s.theme = ThemeMode::Light;
+                s.page_bg = String::new();
+            }
+            Some(2) => {
+                s.theme = ThemeMode::Dark;
+                s.page_bg = String::new();
+            }
+            _ => {
+                s.theme = ThemeMode::System;
+                s.page_bg = String::new();
+            }
+        }
         s.dark_mode = match combo_sel(self.darkpage) {
             Some(2) => DarkMode::Always,
             Some(1) => DarkMode::System,
@@ -2340,6 +2483,7 @@ impl SettingsState {
         s.hotkeys.zoom_in = get_text(self.hotkeys[5]);
         s.hotkeys.zoom_out = get_text(self.hotkeys[6]);
         s.hotkeys.zoom_reset = get_text(self.hotkeys[7]);
+        s.hotkeys.cycle_engine = get_text(self.hotkeys[8]);
 
         let names = [
             "новая вкладка",
@@ -2350,6 +2494,7 @@ impl SettingsState {
             "масштаб +",
             "масштаб −",
             "масштаб 0",
+            "смена поисковика",
         ];
         let specs = [
             s.hotkeys.new_tab.as_str(),
@@ -2360,6 +2505,7 @@ impl SettingsState {
             s.hotkeys.zoom_in.as_str(),
             s.hotkeys.zoom_out.as_str(),
             s.hotkeys.zoom_reset.as_str(),
+            s.hotkeys.cycle_engine.as_str(),
         ];
         for (name, spec) in names.iter().zip(specs.iter()) {
             if hotkeys::parse(spec).is_none() {
@@ -2614,7 +2760,7 @@ fn show_settings_dialog(
         list_url: null_hwnd(),
         list_hwnd: null_hwnd(),
         checks: Vec::new(),
-        hotkeys: [null_hwnd(); 8],
+        hotkeys: [null_hwnd(); 9],
         lists: Vec::new(),
     });
     let ptr = Box::into_raw(state);
@@ -2623,7 +2769,7 @@ fn show_settings_dialog(
         w!("StrizhSettings"),
         w!("Настройки — Стриж"),
         820,
-        800,
+        824,
         ptr as *mut c_void,
     ) else {
         unsafe {
@@ -3436,6 +3582,7 @@ pub fn run() -> Result<(), String> {
         accent,
         accent_brush: unsafe { CreateSolidBrush(accent) },
         data_path: db_path.clone(),
+        spinner_frame: 0,
     });
 
     app.browser.set_adblock_enabled(app.settings.adblock_enabled);

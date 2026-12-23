@@ -78,6 +78,8 @@ pub struct Hotkeys {
     pub zoom_in: String,
     pub zoom_out: String,
     pub zoom_reset: String,
+    /// Смена поисковика (переключение Google/Яндекс/DuckDuckGo).
+    pub cycle_engine: String,
 }
 
 impl Default for Hotkeys {
@@ -91,6 +93,7 @@ impl Default for Hotkeys {
             zoom_in: "Ctrl+Plus".to_string(),
             zoom_out: "Ctrl+Minus".to_string(),
             zoom_reset: "Ctrl+0".to_string(),
+            cycle_engine: "Ctrl+Shift+E".to_string(),
         }
     }
 }
@@ -117,6 +120,8 @@ pub struct Settings {
     pub site_dark_exceptions: Vec<String>,
     pub site_adblock_exceptions: Vec<String>,
     pub site_zoom: HashMap<String, f64>,
+    /// Свой фон страницы («#rrggbb» или пусто — фон сайта/темы).
+    pub page_bg: String,
 }
 
 impl Default for Settings {
@@ -141,6 +146,7 @@ impl Default for Settings {
             site_dark_exceptions: Vec::new(),
             site_adblock_exceptions: Vec::new(),
             site_zoom: HashMap::new(),
+            page_bg: String::new(),
         }
     }
 }
@@ -212,6 +218,17 @@ mod tests {
         let s = Settings::from_json(json).unwrap();
         assert_eq!(s.version, SETTINGS_VERSION);
         assert_eq!(s.home_page, "https://example.org");
+    }
+
+    #[test]
+    fn old_json_gets_new_field_defaults() {
+        let json = r#"{"version":1}"#;
+        let s = Settings::from_json(json).unwrap();
+        assert_eq!(s.page_bg, "");
+        assert_eq!(s.hotkeys.cycle_engine, "Ctrl+Shift+E");
+        // Новые поля переживают полный цикл сериализации.
+        let round = Settings::from_json(&s.to_json().unwrap()).unwrap();
+        assert_eq!(round, s);
     }
 
     #[test]

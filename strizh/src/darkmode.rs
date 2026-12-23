@@ -47,17 +47,30 @@ pub fn decision_for(mode: &DarkMode, host: &str, exceptions: &[String]) -> PageD
 /// Параметры запекаются в скрипт при добавлении через
 /// `AddScriptToExecuteOnDocumentCreated`; при изменении настроек скрипт
 /// перерегистрируется для последующих переходов.
-pub fn bootstrap_script(mode: &DarkMode, exceptions: &[String]) -> String {
+pub fn bootstrap_script(mode: &DarkMode, exceptions: &[String], page_bg: &str) -> String {
     let exceptions_json = serde_json::to_string(exceptions).unwrap_or_else(|_| "[]".to_string());
     let mode_str = match mode {
         DarkMode::Off => "off",
         DarkMode::System => "system",
         DarkMode::Always => "always",
     };
+    let page_bg_json = serde_json::to_string(page_bg).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r#"(function() {{
   "use strict";
-  var cfg = {{ mode: {mode}, exceptions: {exceptions} }};
+  var cfg = {{ mode: {mode}, exceptions: {exceptions}, page_bg: {page_bg} }};
+  // Свой фон страницы (темы «Сепия/Ночь/Терминал» или ручной цвет).
+  try {{
+    var old = document.getElementById("strizh-page-bg");
+    if (old) {{ old.remove(); }}
+    if (cfg.page_bg) {{
+      var st = document.createElement("style");
+      st.id = "strizh-page-bg";
+      st.textContent = "html,body{{background-color:" + cfg.page_bg +
+        " !important;background-image:none !important;}}";
+      (document.head || document.documentElement).appendChild(st);
+    }}
+  }} catch (e) {{}}
   if (!window.DarkReader) {{ return; }}
   try {{
     DarkReader.setFetchMethod(function(url, opts) {{ return window.fetch(url, opts); }});
@@ -78,6 +91,7 @@ pub fn bootstrap_script(mode: &DarkMode, exceptions: &[String]) -> String {
 }})();"#,
         mode = serde_json::to_string(mode_str).unwrap(),
         exceptions = exceptions_json,
+        page_bg = page_bg_json,
     )
 }
 
@@ -123,9 +137,19 @@ mod tests {
 
     #[test]
     fn bootstrap_contains_decision_and_no_network_bridge() {
-        let s = bootstrap_script(&DarkMode::Always, &["a.com".into()]);
+        let s = bootstrap_script(&DarkMode::Always, &["a.com".into()], "");
         assert!(s.contains("DarkReader.enable()"));
         assert!(s.contains("a.com"));
         assert!(!s.contains("chrome.runtime"));
+        assert!(s.contains("page_bg: \"\""));
+    }
+
+    #[test]
+    fn bootstrap_injects_custom_page_background() {
+        let s = bootstrap_script(&DarkMode::Off, &[], "#12121a");
+        assert!(s.contains("strizh-page-bg"));
+        assert!(s.contains("#12121a"));
+        // Фон применяется даже при выключенном Dark Reader.
+        assert!(s.find("strizh-page-bg").unwrap() < s.find("window.DarkReader").unwrap());
     }
 }

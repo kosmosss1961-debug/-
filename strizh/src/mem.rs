@@ -71,6 +71,23 @@ fn collect_descendants(parent_of: &std::collections::HashMap<u32, Vec<u32>>, roo
 }
 
 /// Измеряет память дерева процессов текущего приложения.
+/// Загрузка физической памяти системой в процентах (0..=100).
+///
+/// Используется сторожем памяти: при нехватке фоновые вкладки
+/// отправляются в suspend, чтобы не перегружать компьютер.
+pub fn memory_load_percent() -> Option<u32> {
+    unsafe {
+        let mut status = windows::Win32::System::SystemInformation::MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<
+                windows::Win32::System::SystemInformation::MEMORYSTATUSEX,
+            >() as u32,
+            ..Default::default()
+        };
+        windows::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut status).ok()?;
+        Some(status.dwMemoryLoad)
+    }
+}
+
 pub fn measure_tree() -> TreeMemory {
     let my_pid = std::process::id();
     let mut result = TreeMemory::default();
