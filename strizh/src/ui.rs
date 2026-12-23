@@ -24,8 +24,8 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, REC
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     CreateFontIndirectW, CreateSolidBrush, DeleteObject, GetStockObject, GetSysColorBrush,
-    LOGFONTW, SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE, DEFAULT_GUI_FONT, HBRUSH,
-    HGDIOBJ, HDC, TRANSPARENT,
+    FONT_CHARSET, FONT_QUALITY, LOGFONTW, SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE,
+    DEFAULT_GUI_FONT, HBRUSH, HGDIOBJ, HDC, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -243,14 +243,16 @@ fn ui_font() -> HGDIOBJ {
         let mut lf = LOGFONTW::default();
         lf.lfHeight = -16; // ~12.75 pt вместо системных -11 (~8.25 pt)
         lf.lfWeight = 400; // FW_NORMAL
-        lf.lfCharSet = 1; // DEFAULT_CHARSET
-        lf.lfQuality = 4; // CLEARTYPE_QUALITY
+        lf.lfCharSet = FONT_CHARSET(1); // DEFAULT_CHARSET
+        lf.lfQuality = FONT_QUALITY(4); // CLEARTYPE_QUALITY
         let face: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
         let n = face.len().min(lf.lfFaceName.len());
         lf.lfFaceName[..n].copy_from_slice(&face[..n]);
-        match CreateFontIndirectW(&lf) {
-            Ok(f) => f.0 as isize,
-            Err(_) => GetStockObject(DEFAULT_GUI_FONT).0 as isize,
+        let f = CreateFontIndirectW(&lf);
+        if f.0.is_null() {
+            GetStockObject(DEFAULT_GUI_FONT).0 as isize
+        } else {
+            f.0 as isize
         }
     });
     HGDIOBJ(ptr as *mut std::ffi::c_void)
