@@ -3561,30 +3561,25 @@ unsafe extern "system" fn cookies_wnd_proc(
             if p == 0 {
                 return LRESULT(0);
             }
-            let st = p as *mut CookiesState;
+            let st = &mut *(p as *mut CookiesState);
             match id {
                 ID_CK_DEL => {
-                    if let Some(i) = lb_sel((*st).list) {
-                        if i < (*st).cookies.len() {
-                            let _ = (*st).mgr.DeleteCookie(&(*st).cookies[i]);
-                            (*st).cookies.remove(i);
-                            (*st).strings.remove(i);
-                            SendMessageW(
-                                (*st).list,
-                                LB_DELETESTRING,
-                                Some(WPARAM(i)),
-                                None,
-                            );
+                    if let Some(i) = lb_sel(st.list) {
+                        if i < st.cookies.len() {
+                            let _ = st.mgr.DeleteCookie(&st.cookies[i]);
+                            st.cookies.remove(i);
+                            st.strings.remove(i);
+                            SendMessageW(st.list, LB_DELETESTRING, Some(WPARAM(i)), None);
                         }
                     } else {
                         msgbox(hwnd, "Выберите куку.");
                     }
                 }
                 ID_CK_DELALL => {
-                    let _ = (*st).mgr.DeleteAllCookies();
-                    (*st).cookies.clear();
-                    (*st).strings.clear();
-                    lb_reset((*st).list);
+                    let _ = st.mgr.DeleteAllCookies();
+                    st.cookies.clear();
+                    st.strings.clear();
+                    lb_reset(st.list);
                 }
                 ID_CK_CLOSE => {
                     let _ = DestroyWindow(hwnd);
