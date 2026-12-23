@@ -100,6 +100,15 @@ const TIMER_UNLOAD: usize = 1;
 // Идентификаторы элементов диалога «Настройки»
 const ID_SET_HOME: u16 = 402;
 const ID_SET_SEARCH: u16 = 404;
+const ID_SET_ENGINE: u16 = 405;
+
+/// Пресеты поисковых систем (индексы совпадают с комбобоксом в настройках).
+const SEARCH_PRESETS: [&str; 3] = [
+    "https://www.google.com/search?q={q}",
+    "https://yandex.ru/search/?text={q}",
+    "https://duckduckgo.com/?q={q}",
+];
+const SEARCH_ENGINE_NAMES: [&str; 4] = ["Google", "Яндекс", "DuckDuckGo", "Свой шаблон"];
 const ID_SET_THEME: u16 = 406;
 const ID_SET_DARKPAGE: u16 = 408;
 const ID_SET_ACCENT: u16 = 410;
@@ -1797,6 +1806,7 @@ struct SettingsState {
     data_path: PathBuf,
     home: HWND,
     search: HWND,
+    engine: HWND,
     folder: HWND,
     minutes: HWND,
     theme: HWND,
@@ -1845,7 +1855,23 @@ impl SettingsState {
             22,
             true,
         );
-        lbl(16, 42, 220, "Шаблон поиска ({q}):");
+        lbl(16, 42, 220, "Поиск ({q}):");
+        self.engine = ctrl(
+            dlg,
+            w!("COMBOBOX"),
+            ID_SET_ENGINE,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            Default::default(),
+            244,
+            40,
+            190,
+            220,
+            true,
+        );
+        for name in SEARCH_ENGINE_NAMES {
+            combo_add(self.engine, name);
+        }
         self.search = ctrl(
             dlg,
             w!("EDIT"),
@@ -1853,9 +1879,9 @@ impl SettingsState {
             "",
             WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             WS_EX_CLIENTEDGE,
-            244,
+            440,
             40,
-            544,
+            348,
             22,
             true,
         );
@@ -2176,6 +2202,11 @@ impl SettingsState {
     fn fill(&mut self, s: &Settings) {
         set_text(self.home, &s.home_page);
         set_text(self.search, &s.search_template);
+        let eng = SEARCH_PRESETS
+            .iter()
+            .position(|p| *p == s.search_template.as_str())
+            .unwrap_or(SEARCH_PRESETS.len());
+        combo_select(self.engine, eng);
         set_text(self.folder, &s.download_folder);
         set_text(self.minutes, &s.unload_after_minutes.to_string());
         combo_select(
@@ -2254,7 +2285,10 @@ impl SettingsState {
     fn build(&self, dlg: HWND) -> Option<Settings> {
         let mut s = self.base.clone();
         s.home_page = get_text(self.home);
-        s.search_template = get_text(self.search);
+        s.search_template = match combo_sel(self.engine) {
+            Some(i) if i < SEARCH_PRESETS.len() => SEARCH_PRESETS[i].to_string(),
+            _ => get_text(self.search),
+        };
         s.download_folder = get_text(self.folder);
         s.unload_after_minutes = get_text(self.minutes).trim().parse().unwrap_or(30);
         s.theme = match combo_sel(self.theme) {
@@ -2472,6 +2506,14 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             let state = &mut *(p as *mut SettingsState);
             match id {
+                ID_SET_ENGINE => {
+                    // Смена поисковика подставляет его шаблон в поле ниже.
+                    if let Some(i) = combo_sel(state.engine) {
+                        if let Some(p) = SEARCH_PRESETS.get(i) {
+                            set_text(state.search, p);
+                        }
+                    }
+                }
                 ID_SET_OK => {
                     if let Some(s) = state.build(hwnd) {
                         *state.outcome.borrow_mut() = Some(s);
@@ -2563,6 +2605,7 @@ fn show_settings_dialog(
         data_path,
         home: null_hwnd(),
         search: null_hwnd(),
+        engine: null_hwnd(),
         folder: null_hwnd(),
         minutes: null_hwnd(),
         theme: null_hwnd(),

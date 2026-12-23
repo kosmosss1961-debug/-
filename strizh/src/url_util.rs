@@ -116,6 +116,22 @@ mod tests {
     }
 
     #[test]
+    fn yandex_and_google_templates_build_search() {
+        let y = classify_input("погода москва", "https://yandex.ru/search/?text={q}");
+        assert_eq!(
+            y,
+            NavigationTarget::Search(
+                "https://yandex.ru/search/?text=%D0%BF%D0%BE%D0%B3%D0%BE%D0%B4%D0%B0+%D0%BC%D0%BE%D1%81%D0%BA%D0%B2%D0%B0".to_string()
+            )
+        );
+        let g = classify_input("rustlang", "https://www.google.com/search?q={q}");
+        assert_eq!(
+            g,
+            NavigationTarget::Search("https://www.google.com/search?q=rustlang".to_string())
+        );
+    }
+
+    #[test]
     fn single_word_without_dot_is_search() {
         assert!(matches!(
             classify_input("стриж", "https://duckduckgo.com/?q={q}"),
