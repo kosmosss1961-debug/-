@@ -1,0 +1,222 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const SETTINGS_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    Light,
+    Dark,
+    System,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        Self::System
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DarkMode {
+    Off,
+    System,
+    Always,
+}
+
+impl Default for DarkMode {
+    fn default() -> Self {
+        Self::System
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolbarVisibility {
+    pub back: bool,
+    pub forward: bool,
+    pub reload: bool,
+    pub home: bool,
+    pub new_tab: bool,
+    pub close_tab: bool,
+    pub bookmark: bool,
+    pub find: bool,
+    pub zoom: bool,
+    pub downloads: bool,
+    pub history: bool,
+    pub bookmarks: bool,
+    pub settings: bool,
+}
+
+impl Default for ToolbarVisibility {
+    fn default() -> Self {
+        Self {
+            back: true,
+            forward: true,
+            reload: true,
+            home: true,
+            new_tab: true,
+            close_tab: true,
+            bookmark: true,
+            find: true,
+            zoom: true,
+            downloads: true,
+            history: true,
+            bookmarks: true,
+            settings: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Hotkeys {
+    pub new_tab: String,
+    pub close_tab: String,
+    pub reload: String,
+    pub address: String,
+    pub find: String,
+    pub zoom_in: String,
+    pub zoom_out: String,
+    pub zoom_reset: String,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            new_tab: "Ctrl+T".to_string(),
+            close_tab: "Ctrl+W".to_string(),
+            reload: "Ctrl+R".to_string(),
+            address: "Ctrl+L".to_string(),
+            find: "Ctrl+F".to_string(),
+            zoom_in: "Ctrl+Plus".to_string(),
+            zoom_out: "Ctrl+Minus".to_string(),
+            zoom_reset: "Ctrl+0".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Settings {
+    pub version: u32,
+    pub home_page: String,
+    pub search_template: String,
+    pub theme: ThemeMode,
+    pub accent_color: String,
+    pub dark_mode: DarkMode,
+    pub adblock_enabled: bool,
+    pub hardware_acceleration: bool,
+    pub suspend_inactive_tabs: bool,
+    pub unload_inactive_tabs: bool,
+    pub unload_after_minutes: u32,
+    pub toolbar: ToolbarVisibility,
+    pub hotkeys: Hotkeys,
+    pub download_folder: String,
+    pub ask_before_download: bool,
+    pub confirm_external_protocols: bool,
+    pub site_dark_exceptions: Vec<String>,
+    pub site_adblock_exceptions: Vec<String>,
+    pub site_zoom: HashMap<String, f64>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: SETTINGS_VERSION,
+            home_page: "https://duckduckgo.com".to_string(),
+            search_template: "https://duckduckgo.com/?q={q}".to_string(),
+            theme: ThemeMode::System,
+            accent_color: "#2f6fed".to_string(),
+            dark_mode: DarkMode::System,
+            adblock_enabled: true,
+            hardware_acceleration: true,
+            suspend_inactive_tabs: true,
+            unload_inactive_tabs: false,
+            unload_after_minutes: 30,
+            toolbar: ToolbarVisibility::default(),
+            hotkeys: Hotkeys::default(),
+            download_folder: String::new(),
+            ask_before_download: true,
+            confirm_external_protocols: true,
+            site_dark_exceptions: Vec::new(),
+            site_adblock_exceptions: Vec::new(),
+            site_zoom: HashMap::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn migrated(mut self) -> Self {
+        if self.version == 0 {
+            self.version = SETTINGS_VERSION;
+        }
+        if self.version > SETTINGS_VERSION {
+            self.version = SETTINGS_VERSION;
+        }
+        if self.search_template.trim().is_empty() {
+            self.search_template = "https://duckduckgo.com/?q={q}".to_string();
+        }
+        if self.home_page.trim().is_empty() {
+            self.home_page = "https://duckduckgo.com".to_string();
+        }
+        if self.unload_after_minutes == 0 {
+            self.unload_after_minutes = 30;
+        }
+        self
+    }
+
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        let settings: Settings = serde_json::from_str(text)?;
+        Ok(settings.migrated())
+    }
+}
+
+/// Глобальный снимок настроек для обработчиков WebView2 (UI-поток).
+/// Основной экземпляр живёт в `Browser`; здесь — копия для подтверждений
+/// загрузок и чтения из диалогов.
+pub fn global() -> &'static std::sync::RwLock<Settings> {
+    static G: std::sync::OnceLock<std::sync::RwLock<Settings>> = std::sync::OnceLock::new();
+    G.get_or_init(|| std::sync::RwLock::new(Settings::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_russian_and_safe() {
+        let s = Settings::default();
+        assert_eq!(s.version, SETTINGS_VERSION);
+        assert!(s.adblock_enabled);
+        assert!(s.hardware_acceleration);
+        assert!(s.confirm_external_protocols);
+    }
+
+    #[test]
+    fn json_roundtrip_preserves_settings() {
+        let mut s = Settings::default();
+        s.home_page = "https://example.com".to_string();
+        s.site_zoom.insert("example.com".to_string(), 1.25);
+        let json = s.to_json().unwrap();
+        let back = Settings::from_json(&json).unwrap();
+        assert_eq!(s, back);
+    }
+
+    #[test]
+    fn old_json_without_version_migrates() {
+        let json = r#"{"home_page":"https://example.org","search_template":"https://duckduckgo.com/?q={q}"}"#;
+        let s = Settings::from_json(json).unwrap();
+        assert_eq!(s.version, SETTINGS_VERSION);
+        assert_eq!(s.home_page, "https://example.org");
+    }
+
+    #[test]
+    fn empty_search_template_is_restored() {
+        let mut s = Settings::default();
+        s.search_template = " ".to_string();
+        assert_eq!(s.migrated().search_template, "https://duckduckgo.com/?q={q}");
+    }
+}

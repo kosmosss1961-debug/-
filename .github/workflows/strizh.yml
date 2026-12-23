@@ -9,36 +9,36 @@ permissions:
   checks: write
 
 jobs:
-  probe:
+  build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Probe
+      - name: Build, test, clippy
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force logs | Out-Null
-          & {
-            "== OS"; (Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version | Format-List | Out-String).Trim()
-            "== CPU/RAM"; (Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores | Format-List | Out-String).Trim()
-            "== rust"; rustup show; rustc -Vv; cargo -V
-            "== session"; (Get-Process -Id $PID).SessionId; query session 2>&1
-            Add-Type -AssemblyName System.Windows.Forms
-            "UserInteractive=$([Environment]::UserInteractive)"; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { "screen $($_.Bounds)" }
-            "== WebView2 runtime"
-            Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue | Select-Object pv,name | Format-List | Out-String
-            Get-ChildItem 'C:\Program Files (x86)\Microsoft\EdgeWebView\Application' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
-            "== SDK"; Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
-            "== versions on crates.io"
-            cargo new --quiet probe; Set-Location probe
-            cargo add --quiet serde@1 --features derive; cargo add --quiet serde_json@1; cargo add --quiet url@2
-            cargo add --quiet adblock --no-default-features --features embedded-domain-resolver,full-regex-handling
-            cargo add --quiet rusqlite --no-default-features --features bundled
-            cargo add --quiet webview2-com@0.39; cargo add --quiet windows@0.62; cargo add --quiet --build winresource; cargo add --quiet --build embed-resource
-            Get-Content Cargo.toml
-            cargo generate-lockfile
-            Get-Content Cargo.lock
-          } *>&1 | Out-File -Encoding utf8 logs/probe.txt
-          Get-Content logs/probe.txt
+          Set-Location strizh
+
+          "== cargo/rustc" | Out-File -Encoding utf8 ../logs/toolchain.txt
+          rustup show *>&1 | Out-File -Append -Encoding utf8 ../logs/toolchain.txt
+          cargo -V *>&1 | Out-File -Append -Encoding utf8 ../logs/toolchain.txt
+          rustc -V *>&1 | Out-File -Append -Encoding utf8 ../logs/toolchain.txt
+
+          "== cargo build --release" | Out-File -Encoding utf8 ../logs/build.txt
+          cargo build --release *>&1 | Out-File -Append -Encoding utf8 ../logs/build.txt
+          $buildExit = $LASTEXITCODE
+
+          "== cargo test --release" | Out-File -Encoding utf8 ../logs/test.txt
+          cargo test --release *>&1 | Out-File -Append -Encoding utf8 ../logs/test.txt
+          $testExit = $LASTEXITCODE
+
+          "== cargo clippy --all-targets --release" | Out-File -Encoding utf8 ../logs/clippy.txt
+          cargo clippy --all-targets --release *>&1 | Out-File -Append -Encoding utf8 ../logs/clippy.txt
+          $clippyExit = $LASTEXITCODE
+
+          "build=$buildExit test=$testExit clippy=$clippyExit"
+          if ($buildExit -ne 0 -or $testExit -ne 0) { exit 1 }
+
       - name: Publish logs
         if: always()
         shell: bash
@@ -52,7 +52,8 @@ jobs:
               data = open(path, encoding="utf-8-sig", errors="replace").read()
               parts = [data[i:i + 60000] for i in range(0, len(data), 60000)] or [""]
               for n, part in enumerate(parts):
-                  body = {"name": f"log:{os.path.basename(path)}:{n}", "head_sha": sha, "status": "completed", "conclusion": "neutral",
+                  body = {"name": f"log:{os.path.basename(path)}:{n}", "head_sha": sha, "status": "completed",
+                          "conclusion": "neutral",
                           "output": {"title": path, "summary": f"part {n + 1}/{len(parts)}", "text": part}}
                   subprocess.run(["gh", "api", f"repos/{repo}/check-runs", "--input", "-", "--silent"], input=json.dumps(body).encode(), check=True)
           PY

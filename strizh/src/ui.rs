@@ -1,0 +1,3483 @@
+//! Главное окно Стрижа и все диалоги.
+//!
+//! Архитектура: нативное окно Win32 (класс `StrizhMain`) со строкой
+//! инструментов, адресной строкой (дочерний `EDIT` с подклассом), полосой
+//! вкладок (`SysTabControl32`), строкой поиска, областью просмотра и
+//! статус-баром. Сайт загружается только в область просмотра — элементы
+//! управления принадлежат окну приложения и не доступны странице.
+//!
+//! Все обработчики WebView2 приходят в UI-поток и складываются в очередь
+//! (`PostSink` + `WM_APP`), главный цикл сообщений разгребает её без
+//! потоковых гонок. Диалоги — собственные окна с модальным циклом
+//! (`EnableWindow(owner,false)` + вложенный `GetMessage`).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, GetStockObject, GetSysColorBrush, SetBkColor, SetBkMode,
+    SetTextColor, COLOR_BTNFACE, DEFAULT_GUI_FONT, HBRUSH, HGDIOBJ, HDC, TRANSPARENT,
+};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::Controls::{
+    EM_SETSEL, GetDlgCtrlID, BST_CHECKED, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS,
+    TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+use crate::darkmode;
+use crate::filters;
+use crate::hotkeys;
+use crate::mem;
+use crate::settings::{self, DarkMode, Settings, ThemeMode};
+use crate::store::{self, Bookmark, DownloadEntry, FilterList, HistoryEntry, Store};
+use crate::url_util::{self, NavigationTarget};
+use crate::webview::{download_target, AppEventSink, Browser, TabEvent, TabId};
+
+// ---------------------------------------------------------------------------
+// Команды (WM_COMMAND, id < 200 — меню, ускорители и кнопки панели)
+// ---------------------------------------------------------------------------
+const CMD_BACK: u16 = 1;
+const CMD_FORWARD: u16 = 2;
+const CMD_RELOAD: u16 = 3;
+const CMD_HOME: u16 = 4;
+const CMD_NEW_TAB: u16 = 5;
+const CMD_CLOSE_TAB: u16 = 6;
+const CMD_FOCUS_ADDR: u16 = 7;
+const CMD_FIND: u16 = 8;
+const CMD_FIND_NEXT: u16 = 9;
+const CMD_FIND_PREV: u16 = 10;
+const CMD_FIND_CLOSE: u16 = 11;
+const CMD_ZOOM_IN: u16 = 12;
+const CMD_ZOOM_OUT: u16 = 13;
+const CMD_ZOOM_RESET: u16 = 14;
+const CMD_BOOKMARKS: u16 = 15;
+const CMD_HISTORY: u16 = 16;
+const CMD_DOWNLOADS: u16 = 17;
+const CMD_SETTINGS: u16 = 18;
+const CMD_ABOUT: u16 = 19;
+const CMD_EXIT: u16 = 20;
+const CMD_ADD_BOOKMARK: u16 = 21;
+const CMD_NEXT_TAB: u16 = 22;
+const CMD_PREV_TAB: u16 = 23;
+const CMD_MEMORY: u16 = 24;
+const CMD_TOGGLE_DARK: u16 = 25;
+const CMD_TOGGLE_ADBLOCK: u16 = 26;
+const CMD_ZOOM_LABEL: u16 = 199; // надпись масштаба (никогда не диспетчеризуется)
+
+// Идентификаторы элементов главного окна (>= 200)
+const IDC_ADDR: u16 = 200;
+const IDC_FIND_EDIT: u16 = 201;
+const IDC_TABS: u16 = 210;
+const IDC_STATUS: u16 = 211;
+const IDC_VIEWPORT: u16 = 212;
+
+// Сообщения
+const WM_EVENTS: u32 = WM_APP; // очередь событий WebView2
+const WM_FILTERS_UPDATED: u32 = WM_APP + 1; // фоновое обновление списков завершено
+const TIMER_UNLOAD: usize = 1;
+
+// Идентификаторы элементов диалога «Настройки»
+const ID_SET_HOME: u16 = 402;
+const ID_SET_SEARCH: u16 = 404;
+const ID_SET_THEME: u16 = 406;
+const ID_SET_DARKPAGE: u16 = 408;
+const ID_SET_ACCENT: u16 = 410;
+const ID_SET_ADBLOCK: u16 = 412;
+const ID_SET_GPU: u16 = 414;
+const ID_SET_SUSPEND: u16 = 416;
+const ID_SET_UNLOAD: u16 = 418;
+const ID_SET_MINUTES: u16 = 419;
+const ID_SET_ASKDL: u16 = 420;
+const ID_SET_EXT: u16 = 422;
+const ID_SET_FOLDER: u16 = 424;
+const ID_SET_TB_BASE: u16 = 430; // 13 чеков: 430..442
+const ID_SET_HK_BASE: u16 = 444; // 8 пар: (444+2i метка, 445+2i поле)
+const ID_SET_FL_URL: u16 = 460;
+const ID_SET_FL_LIST: u16 = 461;
+const ID_SET_FL_ADD: u16 = 462;
+const ID_SET_FL_TOGGLE: u16 = 463;
+const ID_SET_FL_UPDATE: u16 = 464;
+const ID_SET_FL_DEL: u16 = 465;
+const ID_SET_FL_UPDALL: u16 = 467;
+const ID_SET_OK: u16 = 470;
+const ID_SET_RESET: u16 = 471;
+const ID_SET_EXPORT: u16 = 472;
+const ID_SET_IMPORT: u16 = 473;
+const ID_SET_CANCEL: u16 = 474;
+
+// Диалоги списков
+const ID_BM_LIST: u16 = 501;
+const ID_BM_OPEN: u16 = 502;
+const ID_BM_DEL: u16 = 503;
+const ID_BM_CLOSE: u16 = 504;
+const ID_HI_LIST: u16 = 511;
+const ID_HI_OPEN: u16 = 512;
+const ID_HI_CLEAR: u16 = 513;
+const ID_HI_CLOSE: u16 = 514;
+const ID_DL_LIST: u16 = 521;
+const ID_DL_OPEN: u16 = 522;
+const ID_DL_SHOW: u16 = 523;
+const ID_DL_CLOSE: u16 = 524;
+
+const ACCENT_PALETTE: [&str; 6] = [
+    "#2f6fed",
+    "#c0392b",
+    "#27ae60",
+    "#8e44ad",
+    "#e67e22",
+    "#16a085",
+];
+
+static MAIN_HWND: OnceLock<HWND> = OnceLock::new();
+
+fn main_hwnd() -> Option<HWND> {
+    MAIN_HWND.get().copied()
+}
+
+// ---------------------------------------------------------------------------
+// Мелкие помощники Win32
+// ---------------------------------------------------------------------------
+
+fn null_hwnd() -> HWND {
+    HWND(std::ptr::null_mut())
+}
+
+fn set_font(h: HWND) {
+    if h.0.is_null() {
+        return;
+    }
+    unsafe {
+        let f = GetStockObject(DEFAULT_GUI_FONT);
+        let _ = SendMessageW(h, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(1));
+    }
+}
+
+/// Создаёт дочерний элемент управления и задаёт ему системный шрифт.
+fn ctrl(
+    parent: HWND,
+    class: PCWSTR,
+    id: u16,
+    text: &str,
+    style: WINDOW_STYLE,
+    ex: WINDOW_EX_STYLE,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    visible: bool,
+) -> HWND {
+    let t = HSTRING::from(text);
+    let mut st = style | WS_CHILD;
+    if visible {
+        st |= WS_VISIBLE;
+    }
+    let hmenu = if id == 0 {
+        None
+    } else {
+        Some(HMENU(id as usize as *mut c_void))
+    };
+    unsafe {
+        let hwnd = CreateWindowExW(
+            ex,
+            class,
+            &t,
+            st,
+            x,
+            y,
+            w,
+            h,
+            Some(parent),
+            hmenu,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| null_hwnd());
+        set_font(hwnd);
+        hwnd
+    }
+}
+
+fn move_to(h: HWND, x: i32, y: i32, w: i32, h2: i32) {
+    if h.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(h, None, x, y, w, h2, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+fn get_text(h: HWND) -> String {
+    if h.0.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 4096];
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    if n <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+fn set_text(h: HWND, s: &str) {
+    if h.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowTextW(h, &HSTRING::from(s));
+    }
+}
+
+fn get_check(h: HWND) -> bool {
+    unsafe { SendMessageW(h, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize }
+}
+
+fn set_check(h: HWND, on: bool) {
+    unsafe {
+        SendMessageW(
+            h,
+            BM_SETCHECK,
+            WPARAM(if on { BST_CHECKED.0 as usize } else { 0 }),
+            None,
+        );
+    }
+}
+
+fn combo_add(cb: HWND, text: &str) {
+    let t = HSTRING::from(text);
+    unsafe {
+        SendMessageW(cb, CB_ADDSTRING, None, LPARAM(t.as_ptr() as isize));
+    }
+}
+
+fn combo_select(cb: HWND, idx: usize) {
+    unsafe {
+        SendMessageW(cb, CB_SETCURSEL, WPARAM(idx), LPARAM(0));
+    }
+}
+
+fn combo_sel(cb: HWND) -> Option<usize> {
+    let r = unsafe { SendMessageW(cb, CB_GETCURSEL, None, None) }.0;
+    if r < 0 {
+        None
+    } else {
+        Some(r as usize)
+    }
+}
+
+fn combo_text(cb: HWND, idx: usize) -> String {
+    let mut buf = [0u16; 256];
+    let r = unsafe {
+        SendMessageW(
+            cb,
+            CB_GETLBTEXT,
+            WPARAM(idx),
+            LPARAM(buf.as_mut_ptr() as isize),
+        )
+    }
+    .0;
+    if r < 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..r as usize])
+    }
+}
+
+fn lb_add(lb: HWND, text: &str) {
+    let t = HSTRING::from(text);
+    unsafe {
+        SendMessageW(lb, LB_ADDSTRING, None, LPARAM(t.as_ptr() as isize));
+    }
+}
+
+fn lb_reset(lb: HWND) {
+    unsafe {
+        SendMessageW(lb, LB_RESETCONTENT, None, None);
+    }
+}
+
+fn lb_sel(lb: HWND) -> Option<usize> {
+    let r = unsafe { SendMessageW(lb, LB_GETCURSEL, None, None) }.0;
+    if r < 0 {
+        None
+    } else {
+        Some(r as usize)
+    }
+}
+
+fn msgbox(owner: HWND, text: &str) {
+    unsafe {
+        let _ = MessageBoxW(
+            Some(owner),
+            &HSTRING::from(text),
+            w!("Стриж"),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
+fn arrow_cursor() -> HCURSOR {
+    unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_else(|_| HCURSOR(std::ptr::null_mut())) }
+}
+
+fn register_class(name: PCWSTR, proc: WNDPROC) {
+    unsafe {
+        let hinst = GetModuleHandleW(None::<&PCWSTR>)
+            .map(|m| HINSTANCE(m.0))
+            .unwrap_or(HINSTANCE(std::ptr::null_mut()));
+        let wc = WNDCLASSW {
+            lpfnWndProc: proc,
+            lpszClassName: name,
+            hInstance: hinst,
+            hCursor: arrow_cursor(),
+            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    }
+}
+
+fn client_rect(hwnd: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+    }
+    r
+}
+
+fn center_on(owner: HWND, dlg: HWND) {
+    unsafe {
+        let mut ro = RECT::default();
+        let mut rd = RECT::default();
+        let _ = GetWindowRect(owner, &mut ro);
+        let _ = GetWindowRect(dlg, &mut rd);
+        let w = rd.right - rd.left;
+        let h = rd.bottom - rd.top;
+        let x = ro.left + (ro.right - ro.left - w) / 2;
+        let y = ro.top + (ro.bottom - ro.top - h) / 2;
+        let _ = SetWindowPos(dlg, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// Модальный цикл: блокирует владельца и крутит GetMessage до закрытия окна.
+fn run_modal(owner: HWND, dlg: HWND) {
+    unsafe {
+        let _ = EnableWindow(owner, false);
+        let _ = SetFocus(Some(dlg));
+        let mut msg = MSG::default();
+        while IsWindow(Some(dlg)).as_bool() {
+            let r = GetMessageW(&mut msg, None, 0, 0).0;
+            if r == 0 {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            if r < 0 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+        let _ = EnableWindow(owner, true);
+        let _ = SetFocus(Some(owner));
+    }
+}
+
+fn create_dialog(
+    owner: HWND,
+    class: PCWSTR,
+    title: PCWSTR,
+    width: i32,
+    height: i32,
+    param: *mut c_void,
+) -> Option<HWND> {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            class,
+            title,
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            width,
+            height,
+            Some(owner),
+            None,
+            None,
+            Some(param as *const c_void),
+        )
+        .ok()?;
+        center_on(owner, hwnd);
+        Some(hwnd)
+    }
+}
+
+/// Диалог выбора файла: `save` — «Сохранить», иначе «Открыть».
+fn pick_file(owner: HWND, save: bool, title: &str, filter: &str, initial: &str) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 4096];
+    let init: Vec<u16> = initial.encode_utf16().chain(std::iter::once(0)).collect();
+    let n = init.len().min(buf.len() - 1);
+    buf[..n].copy_from_slice(&init[..n]);
+    let filter_w: Vec<u16> = filter.encode_utf16().collect();
+    let title_w = HSTRING::from(title);
+    let mut ofn = OPENFILENAMEW::default();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = PCWSTR(filter_w.as_ptr());
+    ofn.lpstrTitle = PCWSTR(title_w.as_ptr());
+    ofn.lpstrFile = PWSTR(buf.as_mut_ptr());
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.Flags = if save {
+        OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    } else {
+        OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    };
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if !ok.as_bool() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]);
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+fn default_downloads() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn parse_accent(hex: &str) -> COLORREF {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() == 6 {
+        if let Ok(v) = u32::from_str_radix(h, 16) {
+            let r = (v >> 16) & 0xFF;
+            let g = (v >> 8) & 0xFF;
+            let b = v & 0xFF;
+            return COLORREF(r | (g << 8) | (b << 16));
+        }
+    }
+    COLORREF(0x00ED_6F_2F) // #2f6fed
+}
+
+fn list_has_host(list: &[String], host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    list.iter().any(|e| {
+        let e = e.to_ascii_lowercase();
+        host == e || (host.ends_with(&format!(".{e}")) && e.contains('.'))
+    })
+}
+
+fn set_dark_title(hwnd: HWND, dark: bool) {
+    let v: i32 = if dark { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &v as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+fn system_dark_mode() -> bool {
+    let mut value: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    err.0 == 0 && value == 0
+}
+
+fn apply_dark_to_dialog(dlg: HWND) {
+    let dark = match settings::global()
+        .read()
+        .map(|s| s.theme.clone())
+        .unwrap_or_else(|e| e.into_inner().clone())
+    {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => system_dark_mode(),
+    };
+    set_dark_title(dlg, dark);
+}
+
+// ---------------------------------------------------------------------------
+// Канал событий WebView2 → главный цикл
+// ---------------------------------------------------------------------------
+
+struct PostSink {
+    hwnd: HWND,
+    queue: Rc<RefCell<Vec<TabEvent>>>,
+}
+
+impl AppEventSink for PostSink {
+    fn emit(&self, event: TabEvent) {
+        self.queue.borrow_mut().push(event);
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_EVENTS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Главное приложение
+// ---------------------------------------------------------------------------
+
+struct App {
+    hwnd: HWND,
+    viewport: HWND,
+    addr: HWND,
+    tabs: HWND,
+    status: HWND,
+    zoom_label: HWND,
+    find_edit: HWND,
+    find_controls: Vec<HWND>,
+    toolbar_left: Vec<(u16, HWND)>,
+    toolbar_right: Vec<(u16, HWND)>,
+    tab_row_btns: Vec<(u16, HWND)>,
+    browser: Browser,
+    store: Rc<RefCell<Store>>,
+    settings: Settings,
+    accel: Option<HACCEL>,
+    events: Rc<RefCell<Vec<TabEvent>>>,
+    zoom: HashMap<TabId, f64>,
+    last_active: HashMap<TabId, Instant>,
+    last_history: HashMap<TabId, String>,
+    find_visible: bool,
+    status_hint: Option<String>,
+    accent: COLORREF,
+    accent_brush: HBRUSH,
+    data_path: PathBuf,
+}
+
+unsafe fn app_mut(hwnd: HWND) -> Option<&'static mut App> {
+    let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if p == 0 {
+        None
+    } else {
+        Some(&mut *(p as *mut App))
+    }
+}
+
+fn build_accel(s: &Settings) -> Option<HACCEL> {
+    let h = &s.hotkeys;
+    let specs: Vec<(u16, &str)> = vec![
+        (CMD_NEW_TAB, h.new_tab.as_str()),
+        (CMD_CLOSE_TAB, h.close_tab.as_str()),
+        (CMD_RELOAD, h.reload.as_str()),
+        (CMD_FOCUS_ADDR, h.address.as_str()),
+        (CMD_FIND, h.find.as_str()),
+        (CMD_ZOOM_IN, h.zoom_in.as_str()),
+        (CMD_ZOOM_OUT, h.zoom_out.as_str()),
+        (CMD_ZOOM_RESET, h.zoom_reset.as_str()),
+        (CMD_BACK, "Alt+Left"),
+        (CMD_FORWARD, "Alt+Right"),
+        (CMD_HOME, "Alt+Home"),
+        (CMD_RELOAD, "F5"),
+        (CMD_FIND_NEXT, "F3"),
+        (CMD_FIND_PREV, "Shift+F3"),
+        (CMD_BOOKMARKS, "Ctrl+B"),
+        (CMD_HISTORY, "Ctrl+H"),
+        (CMD_DOWNLOADS, "Ctrl+J"),
+        (CMD_NEXT_TAB, "Ctrl+Tab"),
+        (CMD_PREV_TAB, "Ctrl+Shift+Tab"),
+    ];
+    hotkeys::build_accel_table(&specs)
+}
+
+fn build_menu() -> Result<HMENU, String> {
+    unsafe {
+        let bar = CreateMenu().map_err(|e| format!("меню: {e}"))?;
+        let file = CreateMenu().map_err(|e| format!("меню: {e}"))?;
+        AppendMenuW(file, MF_STRING, CMD_NEW_TAB as usize, w!("Новая вкладка\tCtrl+T"))?;
+        AppendMenuW(
+            file,
+            MF_STRING,
+            CMD_CLOSE_TAB as usize,
+            w!("Закрыть вкладку\tCtrl+W"),
+        )?;
+        AppendMenuW(file, MF_SEPARATOR, 0, w!(""))?;
+        AppendMenuW(file, MF_STRING, CMD_BOOKMARKS as usize, w!("Закладки\tCtrl+B"))?;
+        AppendMenuW(file, MF_STRING, CMD_HISTORY as usize, w!("История\tCtrl+H"))?;
+        AppendMenuW(file, MF_STRING, CMD_DOWNLOADS as usize, w!("Загрузки\tCtrl+J"))?;
+        AppendMenuW(file, MF_SEPARATOR, 0, w!(""))?;
+        AppendMenuW(file, MF_STRING, CMD_ADD_BOOKMARK as usize, w!("Добавить закладку"))?;
+        AppendMenuW(file, MF_SEPARATOR, 0, w!(""))?;
+        AppendMenuW(file, MF_STRING, CMD_EXIT as usize, w!("Выход"))?;
+        AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("Файл"))?;
+
+        let view = CreateMenu().map_err(|e| format!("меню: {e}"))?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_ZOOM_IN as usize,
+            w!("Увеличить масштаб\tCtrl++"),
+        )?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_ZOOM_OUT as usize,
+            w!("Уменьшить масштаб\tCtrl+-"),
+        )?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_ZOOM_RESET as usize,
+            w!("Сбросить масштаб\tCtrl+0"),
+        )?;
+        AppendMenuW(view, MF_SEPARATOR, 0, w!(""))?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_TOGGLE_DARK as usize,
+            w!("Тёмный режим для этого сайта"),
+        )?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_TOGGLE_ADBLOCK as usize,
+            w!("Блокировка рекламы для этого сайта"),
+        )?;
+        AppendMenuW(view, MF_SEPARATOR, 0, w!(""))?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_MEMORY as usize,
+            w!("Память процессов WebView2…"),
+        )?;
+        AppendMenuW(bar, MF_POPUP, view.0 as usize, w!("Вид"))?;
+
+        let service = CreateMenu().map_err(|e| format!("меню: {e}"))?;
+        AppendMenuW(service, MF_STRING, CMD_SETTINGS as usize, w!("Настройки…"))?;
+        AppendMenuW(service, MF_SEPARATOR, 0, w!(""))?;
+        AppendMenuW(service, MF_STRING, CMD_ABOUT as usize, w!("О программе…"))?;
+        AppendMenuW(bar, MF_POPUP, service.0 as usize, w!("Сервис"))?;
+        Ok(bar)
+    }
+}
+
+impl App {
+    // --- разметка ----------------------------------------------------------
+
+    fn layout(&self) {
+        let r = client_rect(self.hwnd);
+        let w = r.right;
+        let h = r.bottom;
+        let row1 = 34;
+        let tabs_h = 26;
+        let find_h = if self.find_visible { 32 } else { 0 };
+        let status_h = 22;
+
+        let mut x = 6;
+        for (_, bh) in &self.toolbar_left {
+            move_to(*bh, x, 5, 26, 24);
+            x += 28;
+        }
+
+        let mut xr = w - 6;
+        for (cmd, bh) in self.toolbar_right.iter().rev() {
+            let bw = match *cmd {
+                CMD_FIND | CMD_BOOKMARKS => 48,
+                CMD_ZOOM_LABEL => 44,
+                _ => 26,
+            };
+            xr -= bw;
+            move_to(*bh, xr, 5, bw, 24);
+            xr -= 2;
+        }
+
+        let addr_w = (xr - x - 6).max(80);
+        move_to(self.addr, x + 2, 5, addr_w, 24);
+
+        let mut tr = w - 6;
+        for (_, bh) in self.tab_row_btns.iter().rev() {
+            tr -= 24;
+            move_to(*bh, tr, row1 + 3, 24, 22);
+            tr -= 2;
+        }
+        move_to(self.tabs, 4, row1 + 2, (tr - 8).max(120), tabs_h);
+
+        let fy = row1 + tabs_h + 4;
+        if self.find_controls.len() == 5 {
+            move_to(self.find_controls[0], 6, fy, (w - 260).max(120), 24);
+            move_to(self.find_controls[1], w - 250, fy, 76, 24);
+            move_to(self.find_controls[2], w - 170, fy, 34, 24);
+            move_to(self.find_controls[3], w - 134, fy, 34, 24);
+            move_to(self.find_controls[4], w - 96, fy, 34, 24);
+        }
+
+        move_to(self.status, 0, h - status_h, w, status_h);
+
+        let vy = row1 + tabs_h + find_h;
+        move_to(self.viewport, 0, vy, w, (h - status_h - vy).max(50));
+        self.browser.relayout();
+    }
+
+    fn rebuild_toolbar(&mut self) {
+        for (_, bh) in self.toolbar_left.drain(..) {
+            unsafe {
+                let _ = DestroyWindow(bh);
+            }
+        }
+        for (_, bh) in self.toolbar_right.drain(..) {
+            unsafe {
+                let _ = DestroyWindow(bh);
+            }
+        }
+        for (_, bh) in self.tab_row_btns.drain(..) {
+            unsafe {
+                let _ = DestroyWindow(bh);
+            }
+        }
+        if !self.zoom_label.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.zoom_label);
+            }
+            self.zoom_label = null_hwnd();
+        }
+
+        let v = self.settings.toolbar.clone();
+        let mk = |app: &mut Self, cmd: u16, text: &str, left: bool| {
+            let h = ctrl(
+                app.hwnd,
+                w!("BUTTON"),
+                cmd,
+                text,
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                0,
+                0,
+                26,
+                24,
+                true,
+            );
+            if left {
+                app.toolbar_left.push((cmd, h));
+            } else {
+                app.toolbar_right.push((cmd, h));
+            }
+        };
+
+        if v.back {
+            mk(self, CMD_BACK, "←", true);
+        }
+        if v.forward {
+            mk(self, CMD_FORWARD, "→", true);
+        }
+        if v.reload {
+            mk(self, CMD_RELOAD, "↻", true);
+        }
+        if v.home {
+            mk(self, CMD_HOME, "⌂", true);
+        }
+        if v.bookmark {
+            mk(self, CMD_ADD_BOOKMARK, "☆", false);
+        }
+        if v.downloads {
+            mk(self, CMD_DOWNLOADS, "↓", false);
+        }
+        if v.history {
+            mk(self, CMD_HISTORY, "☰", false);
+        }
+        if v.bookmarks {
+            mk(self, CMD_BOOKMARKS, "Закл.", false);
+        }
+        if v.settings {
+            mk(self, CMD_SETTINGS, "⚙", false);
+        }
+        if v.find {
+            mk(self, CMD_FIND, "Найти", false);
+        }
+        if v.zoom {
+            mk(self, CMD_ZOOM_OUT, "−", false);
+            self.zoom_label = ctrl(
+                self.hwnd,
+                w!("STATIC"),
+                CMD_ZOOM_LABEL,
+                "100%",
+                Default::default(),
+                Default::default(),
+                0,
+                0,
+                44,
+                24,
+                true,
+            );
+            mk(self, CMD_ZOOM_IN, "+", false);
+        }
+        if v.new_tab {
+            mk(self, CMD_NEW_TAB, "+", false);
+            let h = self.toolbar_right.pop().map(|(_, h)| h);
+            if let Some(h) = h {
+                self.tab_row_btns.push((CMD_NEW_TAB, h));
+            }
+        }
+        if v.close_tab {
+            mk(self, CMD_CLOSE_TAB, "✕", false);
+            let h = self.toolbar_right.pop().map(|(_, h)| h);
+            if let Some(h) = h {
+                self.tab_row_btns.push((CMD_CLOSE_TAB, h));
+            }
+        }
+        self.layout();
+        self.update_zoom_label();
+    }
+
+    fn rebuild_accel(&mut self) {
+        if let Some(old) = self.accel.take() {
+            hotkeys::free_accel_table(old);
+        }
+        self.accel = build_accel(&self.settings);
+    }
+
+    // --- обновление представления ------------------------------------------
+
+    fn sync_tabs(&self) {
+        unsafe {
+            SendMessageW(self.tabs, TCM_DELETEALLITEMS, None, None);
+            for (i, t) in self.browser.tabs.iter().enumerate() {
+                let title = if t.title.is_empty() {
+                    format!("Вкладка {}", i + 1)
+                } else {
+                    t.title.clone()
+                };
+                let mut text: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+                let item = TCITEMW {
+                    mask: TCIF_TEXT,
+                    pszText: PWSTR(text.as_mut_ptr()),
+                    cchTextMax: text.len() as i32,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.tabs,
+                    TCM_INSERTITEMW,
+                    WPARAM(i),
+                    LPARAM(&item as *const TCITEMW as isize),
+                );
+            }
+            if let Some(idx) = self.browser.tab_index(self.browser.active) {
+                SendMessageW(self.tabs, TCM_SETCURSEL, WPARAM(idx), LPARAM(0));
+            }
+        }
+    }
+
+    fn update_nav_buttons(&self) {
+        let back = self.browser.can_go_back(self.browser.active);
+        let fwd = self.browser.can_go_forward(self.browser.active);
+        let loading = self
+            .browser
+            .active_tab()
+            .map(|t| t.loading)
+            .unwrap_or(false);
+        for (cmd, h) in &self.toolbar_left {
+            unsafe {
+                match *cmd {
+                    CMD_BACK => {
+                        let _ = EnableWindow(*h, back);
+                    }
+                    CMD_FORWARD => {
+                        let _ = EnableWindow(*h, fwd);
+                    }
+                    CMD_RELOAD => {
+                        let _ = SetWindowTextW(*h, if loading { w!("■") } else { w!("↻") });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn update_zoom_label(&self) {
+        if self.zoom_label.0.is_null() {
+            return;
+        }
+        let z = self.zoom.get(&self.browser.active).copied().unwrap_or(1.0);
+        set_text(self.zoom_label, &format!("{}%", (z * 100.0).round() as i64));
+    }
+
+    fn update_status(&self) {
+        let tab = self.browser.active_tab();
+        let (host, blocked) = match tab {
+            Some(t) => (
+                url_util::host_of(&t.source).unwrap_or_else(|| "новая вкладка".into()),
+                t.blocked,
+            ),
+            None => ("нет вкладок".into(), 0),
+        };
+        let z = self.zoom.get(&self.browser.active).copied().unwrap_or(1.0);
+        let hint = self.status_hint.clone().unwrap_or_default();
+        let mut text = format!(
+            "{host} · масштаб {}% · заблокировано: {blocked}",
+            (z * 100.0).round() as i64
+        );
+        if !hint.is_empty() {
+            text.push_str(" · ");
+            text.push_str(&hint);
+        }
+        set_text(self.status, &text);
+    }
+
+    fn sync_menu_checks(&self) {
+        let host = self.active_host().unwrap_or_default();
+        let dark_on = !host.is_empty()
+            && darkmode::should_apply(&self.settings.dark_mode, &host, &self.settings.site_dark_exceptions);
+        let adblock_on = !host.is_empty()
+            && self.settings.adblock_enabled
+            && !list_has_host(&self.settings.site_adblock_exceptions, &host);
+        unsafe {
+            let menu = GetMenu(self.hwnd);
+            let d = if dark_on { MF_CHECKED.0 } else { 0 };
+            let a = if adblock_on { MF_CHECKED.0 } else { 0 };
+            CheckMenuItem(menu, CMD_TOGGLE_DARK as u32, MF_BYCOMMAND.0 | d);
+            CheckMenuItem(menu, CMD_TOGGLE_ADBLOCK as u32, MF_BYCOMMAND.0 | a);
+        }
+    }
+
+    fn refresh_tab_views(&mut self) {
+        self.sync_tabs();
+        let active = self.browser.active;
+        if let Some(t) = self.browser.tabs.iter().find(|t| t.id == active) {
+            unsafe {
+                if GetFocus() != self.addr {
+                    set_text(self.addr, &t.source);
+                }
+            }
+            let title = if t.title.is_empty() {
+                "Стриж".to_string()
+            } else {
+                format!("{} — Стриж", t.title)
+            };
+            set_text(self.hwnd, &title);
+        }
+        self.last_active.insert(active, Instant::now());
+        self.update_nav_buttons();
+        self.update_status();
+        self.sync_menu_checks();
+    }
+
+    fn active_host(&self) -> Option<String> {
+        self.browser
+            .active_tab()
+            .and_then(|t| url_util::host_of(&t.source))
+    }
+
+    // --- команды -----------------------------------------------------------
+
+    fn dispatch(&mut self, id: u16) {
+        match id {
+            CMD_BACK => {
+                let a = self.browser.active;
+                let _ = self.browser.go_back(a);
+                self.update_nav_buttons();
+            }
+            CMD_FORWARD => {
+                let a = self.browser.active;
+                let _ = self.browser.go_forward(a);
+                self.update_nav_buttons();
+            }
+            CMD_RELOAD => {
+                let a = self.browser.active;
+                let loading = self
+                    .browser
+                    .active_tab()
+                    .map(|t| t.loading)
+                    .unwrap_or(false);
+                let r = if loading {
+                    self.browser.stop(a)
+                } else {
+                    self.browser.reload(a)
+                };
+                if let Err(e) = r {
+                    self.status_hint = Some(e);
+                }
+                self.update_status();
+            }
+            CMD_HOME => {
+                let url = self.settings.home_page.clone();
+                self.navigate(&url);
+            }
+            CMD_NEW_TAB => {
+                if let Err(e) = self.browser.create_tab(None) {
+                    self.status_hint = Some(e);
+                }
+                self.refresh_tab_views();
+                self.focus_address(true);
+            }
+            CMD_CLOSE_TAB => {
+                let a = self.browser.active;
+                if let Err(e) = self.browser.close_tab(a) {
+                    self.status_hint = Some(e);
+                }
+                self.refresh_tab_views();
+            }
+            CMD_FOCUS_ADDR => self.focus_address(true),
+            CMD_FIND => self.show_find(),
+            CMD_FIND_NEXT => self.find_step(true),
+            CMD_FIND_PREV => self.find_step(false),
+            CMD_FIND_CLOSE => self.hide_find(),
+            CMD_ZOOM_IN => self.zoom_by(Some(1.1)),
+            CMD_ZOOM_OUT => self.zoom_by(Some(1.0 / 1.1)),
+            CMD_ZOOM_RESET => self.zoom_by(None),
+            CMD_ADD_BOOKMARK => self.add_bookmark(),
+            CMD_BOOKMARKS => {
+                if let Some(url) = show_bookmarks_dialog(self.hwnd, self.store.clone()) {
+                    self.navigate(&url);
+                }
+            }
+            CMD_HISTORY => {
+                if let Some(url) = show_history_dialog(self.hwnd, self.store.clone()) {
+                    self.navigate(&url);
+                }
+            }
+            CMD_DOWNLOADS => {
+                show_downloads_dialog(self.hwnd, self.store.clone());
+            }
+            CMD_SETTINGS => {
+                let Some(new) = show_settings_dialog(
+                    self.hwnd,
+                    &self.settings,
+                    self.store.clone(),
+                    self.data_path.clone(),
+                ) else {
+                    return;
+                };
+                self.apply_settings(new);
+            }
+            CMD_ABOUT => self.show_about(),
+            CMD_EXIT => {
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+            CMD_NEXT_TAB => self.cycle_tab(1),
+            CMD_PREV_TAB => self.cycle_tab(-1),
+            CMD_MEMORY => self.show_memory(),
+            CMD_TOGGLE_DARK => self.toggle_site_dark(),
+            CMD_TOGGLE_ADBLOCK => self.toggle_site_adblock(),
+            _ => {}
+        }
+    }
+
+    fn navigate(&mut self, url: &str) {
+        if url.trim().is_empty() {
+            return;
+        }
+        let a = self.browser.active;
+        if let Err(e) = self.browser.navigate_tab(a, url) {
+            self.status_hint = Some(e);
+            self.update_status();
+        }
+    }
+
+    fn navigate_from_address(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        match url_util::classify_input(text, &self.settings.search_template) {
+            NavigationTarget::Url(u) => self.navigate(&u),
+            NavigationTarget::Search(u) => self.navigate(&u),
+        }
+    }
+
+    fn focus_address(&self, select_all: bool) {
+        unsafe {
+            let _ = SetFocus(Some(self.addr));
+            if select_all {
+                let _ = SendMessageW(self.addr, EM_SETSEL, WPARAM(0), LPARAM(-1));
+            }
+        }
+    }
+
+    fn show_find(&mut self) {
+        if !self.find_visible {
+            self.find_visible = true;
+            for h in &self.find_controls {
+                unsafe {
+                    let _ = ShowWindow(*h, SW_SHOW);
+                }
+            }
+            self.layout();
+        }
+        unsafe {
+            let _ = SetFocus(Some(self.find_edit));
+            let _ = SendMessageW(self.find_edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        }
+    }
+
+    fn hide_find(&mut self) {
+        if self.find_visible {
+            self.find_visible = false;
+            for h in &self.find_controls {
+                unsafe {
+                    let _ = ShowWindow(*h, SW_HIDE);
+                }
+            }
+            self.layout();
+        }
+        let a = self.browser.active;
+        let _ = self.browser.stop_find(a);
+        if let Some(t) = self.browser.active_tab() {
+            unsafe {
+                let _ = t.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+        }
+    }
+
+    fn find_step(&mut self, forward: bool) {
+        let term = get_text(self.find_edit);
+        if term.is_empty() {
+            return;
+        }
+        let a = self.browser.active;
+        if let Err(e) = self.browser.find_on_page(a, &term, forward) {
+            self.status_hint = Some(e);
+            self.update_status();
+        }
+    }
+
+    fn zoom_by(&mut self, factor: Option<f64>) {
+        let id = self.browser.active;
+        let cur = self.zoom.get(&id).copied().unwrap_or(1.0);
+        let z = match factor {
+            Some(f) => (cur * f).clamp(0.25, 5.0),
+            None => 1.0,
+        };
+        self.zoom.insert(id, z);
+        let _ = self.browser.set_zoom(id, z);
+        if let Some(host) = self.active_host() {
+            let _ = self.store.borrow().set_site_setting(&host, None, None, Some(z));
+        }
+        self.update_zoom_label();
+        self.update_status();
+    }
+
+    fn sync_tab_zoom(&mut self, id: TabId) {
+        let host = self
+            .browser
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| url_util::host_of(&t.source));
+        let stored = host
+            .as_ref()
+            .and_then(|h| self.store.borrow().site_zoom(h).ok().flatten());
+        let z = self.zoom.get(&id).copied().or(stored).unwrap_or(1.0);
+        self.zoom.insert(id, z);
+        let _ = self.browser.set_zoom(id, z);
+        self.update_zoom_label();
+    }
+
+    fn switch_to(&mut self, id: TabId) {
+        if id == self.browser.active {
+            return;
+        }
+        let old = self.browser.active;
+        if self.settings.suspend_inactive_tabs {
+            let _ = self.browser.suspend_tab(old);
+        }
+        if let Err(e) = self.browser.activate(id) {
+            self.status_hint = Some(e);
+        }
+        self.last_active.insert(id, Instant::now());
+        self.sync_tab_zoom(id);
+        self.refresh_tab_views();
+    }
+
+    fn cycle_tab(&mut self, delta: i32) {
+        let n = self.browser.tabs.len();
+        if n == 0 {
+            return;
+        }
+        let idx = self.browser.tab_index(self.browser.active).unwrap_or(0) as i32;
+        let next = ((idx + delta).rem_euclid(n as i32)) as usize;
+        let id = self.browser.tabs[next].id;
+        self.switch_to(id);
+    }
+
+    fn add_bookmark(&mut self) {
+        let page = self.browser.active_tab().map(|t| (t.source.clone(), t.title.clone()));
+        match page {
+            Some((url, title)) if url.starts_with("http") => {
+                let r = self.store.borrow().add_bookmark(&url, &title);
+                self.status_hint = Some(match r {
+                    Ok(()) => "Закладка сохранена".into(),
+                    Err(e) => format!("Ошибка закладки: {e}"),
+                });
+            }
+            _ => {
+                self.status_hint = Some("На этой вкладке нет страницы".into());
+            }
+        }
+        self.update_status();
+    }
+
+    fn toggle_site_dark(&mut self) {
+        let Some(host) = self.active_host() else {
+            self.status_hint = Some("Сначала откройте сайт".into());
+            self.update_status();
+            return;
+        };
+        let on = if list_has_host(&self.settings.site_dark_exceptions, &host) {
+            self.settings
+                .site_dark_exceptions
+                .retain(|e| !e.eq_ignore_ascii_case(&host));
+            false
+        } else {
+            self.settings.site_dark_exceptions.push(host.clone());
+            true
+        };
+        self.persist_settings();
+        self.browser.update_settings(self.settings.clone());
+        let a = self.browser.active;
+        let _ = self.browser.apply_dark_now(a);
+        self.status_hint = Some(if on {
+            format!("Тёмный режим включён для {host}")
+        } else {
+            format!("Тёмный режим выключен для {host}")
+        });
+        self.sync_menu_checks();
+        self.update_status();
+    }
+
+    fn toggle_site_adblock(&mut self) {
+        let Some(host) = self.active_host() else {
+            self.status_hint = Some("Сначала откройте сайт".into());
+            self.update_status();
+            return;
+        };
+        let on = if list_has_host(&self.settings.site_adblock_exceptions, &host) {
+            self.settings
+                .site_adblock_exceptions
+                .retain(|e| !e.eq_ignore_ascii_case(&host));
+            false
+        } else {
+            self.settings.site_adblock_exceptions.push(host.clone());
+            true
+        };
+        self.persist_settings();
+        self.browser.update_settings(self.settings.clone());
+        self.status_hint = Some(if on {
+            format!("Реклама блокируется на {host}")
+        } else {
+            format!("Реклама разрешена на {host}")
+        });
+        self.sync_menu_checks();
+        self.update_status();
+    }
+
+    fn persist_settings(&mut self) {
+        let _ = self.store.borrow().save_settings(&self.settings);
+        *settings::global()
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = self.settings.clone();
+    }
+
+    fn apply_settings(&mut self, s: Settings) {
+        let _ = self.store.borrow().save_settings(&s);
+        *settings::global().write().unwrap_or_else(|e| e.into_inner()) = s.clone();
+        self.settings = s;
+        self.browser.update_settings(self.settings.clone());
+        let _ = self
+            .browser
+            .adblocker
+            .rebuild_from_store(&self.store.borrow());
+        self.rebuild_accel();
+        self.rebuild_toolbar();
+        let accent = parse_accent(&self.settings.accent_color);
+        let new_brush = unsafe { CreateSolidBrush(accent) };
+        let old = std::mem::replace(&mut self.accent_brush, new_brush);
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(old.0));
+        }
+        self.accent = accent;
+        self.apply_theme();
+        self.update_timer();
+        self.sync_menu_checks();
+        self.update_status();
+    }
+
+    fn apply_theme(&self) {
+        let dark = match self.settings.theme {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => system_dark_mode(),
+        };
+        set_dark_title(self.hwnd, dark);
+    }
+
+    fn update_timer(&mut self) {
+        unsafe {
+            if self.settings.unload_inactive_tabs {
+                let _ = SetTimer(Some(self.hwnd), TIMER_UNLOAD, 60_000, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_UNLOAD);
+            }
+        }
+    }
+
+    fn unload_idle_tabs(&mut self) {
+        if !self.settings.unload_inactive_tabs {
+            return;
+        }
+        let idle = Duration::from_secs(self.settings.unload_after_minutes as u64 * 60);
+        let active = self.browser.active;
+        let now = Instant::now();
+        let stale: Vec<TabId> = self
+            .browser
+            .tabs
+            .iter()
+            .filter(|t| t.id != active && !t.suspended)
+            .filter(|t| {
+                self.last_active
+                    .get(&t.id)
+                    .map(|i| now.duration_since(*i) >= idle)
+                    .unwrap_or(false)
+            })
+            .map(|t| t.id)
+            .collect();
+        for id in stale {
+            let _ = self.browser.suspend_tab(id);
+        }
+    }
+
+    fn show_about(&mut self) {
+        let ver = self.browser.browser_version();
+        let m = mem::measure_tree();
+        let text = format!(
+            "Стриж 1.0.0\n\nТехнология рендеринга: Microsoft Edge WebView2 Evergreen ({ver})\n\nПамять дерева процессов WebView2: {} из {} процессов\n(всего дерево: {})\n\nКомпоненты:\n• adblock-rust 0.14.0 — MPL-2.0\n• Dark Reader 4.9.135 — MIT\n• rusqlite (SQLite) — MIT\n\nИнтерфейс: нативный Win32, Rust.",
+            mem::format_bytes(m.webview_bytes),
+            m.webview_count,
+            mem::format_bytes(m.total_bytes)
+        );
+        unsafe {
+            let _ = MessageBoxW(
+                Some(self.hwnd),
+                &HSTRING::from(text),
+                w!("О программе"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
+    fn show_memory(&mut self) {
+        let m = mem::measure_tree();
+        let text = format!(
+            "Дерево процессов Стрижа:\n\nВсего: {} ({} процессов)\nВ том числе WebView2: {} ({} процессов)\n\nСтриж (Rust) считается в общем итоге.\nЗамер выполняется по запросу, без фонового опроса.",
+            mem::format_bytes(m.total_bytes),
+            m.process_count,
+            mem::format_bytes(m.webview_bytes),
+            m.webview_count
+        );
+        unsafe {
+            let _ = MessageBoxW(
+                Some(self.hwnd),
+                &HSTRING::from(text),
+                w!("Память процессов"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
+    // --- события WebView2 ---------------------------------------------------
+
+    fn on_event(&mut self, e: TabEvent) {
+        match e {
+            TabEvent::TitleChanged(id, title) => {
+                if let Some(t) = self.browser.tabs.iter_mut().find(|t| t.id == id) {
+                    t.title = title.clone();
+                }
+                if id == self.browser.active {
+                    let t = if title.is_empty() {
+                        "Стриж".to_string()
+                    } else {
+                        format!("{title} — Стриж")
+                    };
+                    set_text(self.hwnd, &t);
+                }
+                self.sync_tabs();
+            }
+            TabEvent::SourceChanged(id, url) => {
+                if let Some(t) = self.browser.tabs.iter_mut().find(|t| t.id == id) {
+                    t.source = url.clone();
+                }
+                self.last_active.insert(id, Instant::now());
+                if id == self.browser.active {
+                    unsafe {
+                        if GetFocus() != self.addr {
+                            set_text(self.addr, &url);
+                        }
+                    }
+                    self.sync_menu_checks();
+                    self.update_status();
+                }
+            }
+            TabEvent::NavigationStarted(id) => {
+                if let Some(t) = self.browser.tabs.iter_mut().find(|t| t.id == id) {
+                    t.loading = true;
+                }
+                self.last_active.insert(id, Instant::now());
+                if id == self.browser.active {
+                    self.status_hint = Some("Загрузка…".into());
+                    self.update_nav_buttons();
+                    self.update_status();
+                }
+            }
+            TabEvent::NavigationCompleted(id, ok) => {
+                let mut info = None;
+                if let Some(t) = self.browser.tabs.iter_mut().find(|t| t.id == id) {
+                    t.loading = false;
+                    info = Some((t.source.clone(), t.title.clone(), t.blocked));
+                }
+                let (source, title, blocked) = match info {
+                    Some(x) => x,
+                    None => return,
+                };
+                if ok && source.starts_with("http") {
+                    if self.last_history.get(&id) != Some(&source) {
+                        let _ = self.store.borrow().add_history(&source, &title);
+                        self.last_history.insert(id, source.clone());
+                    }
+                }
+                if blocked > 0 {
+                    if let Some(host) = url_util::host_of(&source) {
+                        let _ = self.store.borrow().add_blocked(&host, blocked as i64);
+                    }
+                    if let Some(t) = self.browser.tabs.iter_mut().find(|t| t.id == id) {
+                        t.blocked = 0;
+                    }
+                }
+                if id == self.browser.active {
+                    self.status_hint = None;
+                    self.update_nav_buttons();
+                    self.update_status();
+                    self.sync_menu_checks();
+                }
+            }
+            TabEvent::HistoryChanged(id) => {
+                if id == self.browser.active {
+                    self.update_nav_buttons();
+                }
+            }
+            TabEvent::NewWindowRequested(_, url) => {
+                if let Err(e) = self.browser.create_tab(Some(&url)) {
+                    self.status_hint = Some(e);
+                }
+                self.refresh_tab_views();
+            }
+            TabEvent::DownloadStarted { url, path } => {
+                let name = Path::new(&path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.clone());
+                self.status_hint = Some(format!("Загрузка «{name}» с {url}"));
+                self.update_status();
+            }
+            TabEvent::DownloadFinished { path, completed } => {
+                let name = Path::new(&path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.clone());
+                self.status_hint = Some(if completed {
+                    format!("Сохранено: {name}")
+                } else {
+                    format!("Загрузка прервана: {name}")
+                });
+                self.update_status();
+            }
+            TabEvent::ExternalScheme(_, url) => unsafe {
+                let res = MessageBoxW(
+                    Some(self.hwnd),
+                    &HSTRING::from(format!("Перейти во внешнее приложение?\n\n{url}")),
+                    w!("Внешняя ссылка"),
+                    MB_YESNO | MB_ICONQUESTION,
+                );
+                if res == IDYES {
+                    let _ = ShellExecuteW(
+                        Some(self.hwnd),
+                        w!("open"),
+                        &HSTRING::from(url.as_str()),
+                        None::<&PCWSTR>,
+                        None::<&PCWSTR>,
+                        SW_SHOWNORMAL,
+                    );
+                }
+            },
+            TabEvent::ProcessFailed(_, text) => unsafe {
+                let _ = MessageBoxW(
+                    Some(self.hwnd),
+                    &HSTRING::from(text),
+                    w!("Сбой процесса страницы"),
+                    MB_OK | MB_ICONWARNING,
+                );
+            },
+            TabEvent::BlockedRequest(id) => {
+                if let Some(t) = self.browser.tabs.iter_mut().find(|t| t.id == id) {
+                    t.blocked += 1;
+                }
+                if id == self.browser.active {
+                    self.update_status();
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Процедура главного окна
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn main_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            if let Some(app) = app_mut(hwnd) {
+                app.layout();
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            if id != 0 && id < 200 {
+                if let Some(app) = app_mut(hwnd) {
+                    app.dispatch(id);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_NOTIFY => {
+            if let Some(app) = app_mut(hwnd) {
+                let hdr = &*(lparam.0 as *const NMHDR);
+                if hdr.hwndFrom == app.tabs && hdr.code == TCN_SELCHANGE {
+                    let idx = SendMessageW(app.tabs, TCM_GETCURSEL, None, None).0;
+                    let target = if idx >= 0 {
+                        app.browser.tabs.get(idx as usize).map(|t| t.id)
+                    } else {
+                        None
+                    };
+                    if let Some(id) = target {
+                        app.switch_to(id);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_EVENTS => {
+            let events: Vec<TabEvent> = match app_mut(hwnd) {
+                Some(app) => app.events.borrow_mut().drain(..).collect(),
+                None => Vec::new(),
+            };
+            for e in events {
+                if let Some(app) = app_mut(hwnd) {
+                    app.on_event(e);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_FILTERS_UPDATED => {
+            if let Some(app) = app_mut(hwnd) {
+                let n = wparam.0;
+                let _ = app.browser.adblocker.rebuild_from_store(&app.store.borrow());
+                app.status_hint = Some(if n > 0 {
+                    format!("Списки фильтров обновлены: {n}")
+                } else {
+                    "Обновление списков завершено (без изменений или с ошибками)".into()
+                });
+                app.update_status();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_UNLOAD {
+                if let Some(app) = app_mut(hwnd) {
+                    app.unload_idle_tabs();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC => {
+            let child = HWND(lparam.0 as *mut c_void);
+            let id = GetDlgCtrlID(child);
+            if id == IDC_STATUS as i32 {
+                if let Some(app) = app_mut(hwnd) {
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    let _ = SetBkColor(hdc, app.accent);
+                    let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+                    let _ = SetBkMode(hdc, TRANSPARENT);
+                    return LRESULT(app.accent_brush.0 as isize);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETFOCUS => {
+            if let Some(app) = app_mut(hwnd) {
+                if let Some(t) = app.browser.active_tab() {
+                    let _ = t.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let app = Box::from_raw(p as *mut App);
+                for t in &app.browser.tabs {
+                    let _ = t.controller.Close();
+                }
+                if let Some(a) = app.accel {
+                    hotkeys::free_accel_table(a);
+                }
+                let _ = DeleteObject(HGDIOBJ(app.accent_brush.0));
+                drop(app);
+            }
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Подклассы элементов управления
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn addr_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    refdata: usize,
+) -> LRESULT {
+    if msg == WM_CHAR && wparam.0 == 13 {
+        let text = get_text(hwnd);
+        if let Some(app) = app_mut(HWND(refdata as *mut c_void)) {
+            app.navigate_from_address(&text);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_KEYDOWN && wparam.0 == 27 {
+        if let Some(app) = app_mut(HWND(refdata as *mut c_void)) {
+            if let Some(t) = app.browser.active_tab() {
+                let _ = t.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+        }
+        return LRESULT(0);
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn find_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    refdata: usize,
+) -> LRESULT {
+    if msg == WM_CHAR && wparam.0 == 13 {
+        if let Some(app) = app_mut(HWND(refdata as *mut c_void)) {
+            app.find_step(true);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_KEYDOWN && wparam.0 == 27 {
+        if let Some(app) = app_mut(HWND(refdata as *mut c_void)) {
+            app.hide_find();
+        }
+        return LRESULT(0);
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+// ---------------------------------------------------------------------------
+// Подтверждение загрузки (вызывается из обработчика DownloadStarting)
+// ---------------------------------------------------------------------------
+
+/// Возвращает путь сохранения или `None` — отмена.
+pub fn confirm_download(url: &str, suggested: &str) -> Option<String> {
+    let s = match settings::global().read() {
+        Ok(g) => g.clone(),
+        Err(e) => e.into_inner().clone(),
+    };
+    let _ = url;
+    if !s.ask_before_download {
+        let folder = if !s.download_folder.trim().is_empty() {
+            PathBuf::from(s.download_folder.trim())
+        } else {
+            Path::new(suggested)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(default_downloads)
+        };
+        let _ = std::fs::create_dir_all(&folder);
+        let target = download_target(&folder, suggested);
+        return Some(target.to_string_lossy().to_string());
+    }
+    let owner = main_hwnd().unwrap_or_else(null_hwnd);
+    let initial = if suggested.is_empty() {
+        default_downloads()
+            .join("download")
+            .to_string_lossy()
+            .to_string()
+    } else {
+        suggested.to_string()
+    };
+    pick_file(
+        owner,
+        true,
+        "Сохранить файл",
+        "Все файлы (*.*)\0*.*\0\0",
+        &initial,
+    )
+    .map(|p| p.to_string_lossy().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Диалог «Настройки»
+// ---------------------------------------------------------------------------
+
+struct SettingsState {
+    outcome: Rc<RefCell<Option<Settings>>>,
+    base: Settings,
+    store: Rc<RefCell<Store>>,
+    data_path: PathBuf,
+    home: HWND,
+    search: HWND,
+    folder: HWND,
+    minutes: HWND,
+    theme: HWND,
+    darkpage: HWND,
+    accent: HWND,
+    list_url: HWND,
+    list_hwnd: HWND,
+    checks: Vec<(u16, HWND)>,
+    hotkeys: [HWND; 8],
+    lists: Vec<FilterList>,
+}
+
+impl SettingsState {
+    fn build_controls(&mut self, dlg: HWND) {
+        let r = client_rect(dlg);
+        let cw = r.right;
+        let _ = cw;
+
+        let lbl = |x: i32, y: i32, w: i32, text: &str| {
+            ctrl(
+                dlg,
+                w!("STATIC"),
+                0,
+                text,
+                Default::default(),
+                Default::default(),
+                x,
+                y,
+                w,
+                20,
+                true,
+            )
+        };
+
+        lbl(16, 14, 220, "Домашняя страница:");
+        self.home = ctrl(
+            dlg,
+            w!("EDIT"),
+            ID_SET_HOME,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_EX_CLIENTEDGE,
+            244,
+            12,
+            544,
+            22,
+            true,
+        );
+        lbl(16, 42, 220, "Шаблон поиска ({q}):");
+        self.search = ctrl(
+            dlg,
+            w!("EDIT"),
+            ID_SET_SEARCH,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_EX_CLIENTEDGE,
+            244,
+            40,
+            544,
+            22,
+            true,
+        );
+
+        lbl(16, 70, 220, "Тема окна:");
+        self.theme = ctrl(
+            dlg,
+            w!("COMBOBOX"),
+            ID_SET_THEME,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            Default::default(),
+            244,
+            68,
+            280,
+            220,
+            true,
+        );
+        combo_add(self.theme, "Системная");
+        combo_add(self.theme, "Светлая");
+        combo_add(self.theme, "Тёмная");
+
+        lbl(16, 98, 220, "Тёмный режим страниц:");
+        self.darkpage = ctrl(
+            dlg,
+            w!("COMBOBOX"),
+            ID_SET_DARKPAGE,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            Default::default(),
+            244,
+            96,
+            280,
+            220,
+            true,
+        );
+        combo_add(self.darkpage, "Выкл.");
+        combo_add(self.darkpage, "Системный");
+        combo_add(self.darkpage, "Тёмный всегда");
+
+        lbl(16, 126, 220, "Цвет акцента (статус-бар):");
+        self.accent = ctrl(
+            dlg,
+            w!("COMBOBOX"),
+            ID_SET_ACCENT,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            Default::default(),
+            244,
+            124,
+            280,
+            220,
+            true,
+        );
+        for c in ACCENT_PALETTE {
+            combo_add(self.accent, c);
+        }
+
+        let mk_check = |id: u16, y: i32, text: &str, state: &mut Self| {
+            let h = ctrl(
+                dlg,
+                w!("BUTTON"),
+                id,
+                text,
+                WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                Default::default(),
+                16,
+                y,
+                420,
+                20,
+                true,
+            );
+            state.checks.push((id, h));
+        };
+        mk_check(ID_SET_ADBLOCK, 156, "Блокировка рекламы", self);
+        mk_check(ID_SET_GPU, 178, "Аппаратное ускорение (диагностика)", self);
+        mk_check(ID_SET_SUSPEND, 200, "Приостанавливать фоновые вкладки", self);
+        mk_check(ID_SET_UNLOAD, 222, "Выгружать неактивные вкладки", self);
+        lbl(352, 222, 44, "через");
+        self.minutes = ctrl(
+            dlg,
+            w!("EDIT"),
+            ID_SET_MINUTES,
+            "30",
+            WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_EX_CLIENTEDGE,
+            398,
+            220,
+            50,
+            22,
+            true,
+        );
+        lbl(454, 222, 60, "минут");
+        mk_check(ID_SET_ASKDL, 244, "Спрашивать перед каждой загрузкой", self);
+        mk_check(ID_SET_EXT, 266, "Подтверждать внешние протоколы", self);
+
+        lbl(16, 294, 220, "Папка загрузок:");
+        self.folder = ctrl(
+            dlg,
+            w!("EDIT"),
+            ID_SET_FOLDER,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_EX_CLIENTEDGE,
+            244,
+            292,
+            544,
+            22,
+            true,
+        );
+        lbl(244, 318, 544, "пусто — папка «Загрузки» пользователя");
+
+        // Панель инструментов
+        ctrl(
+            dlg,
+            w!("BUTTON"),
+            0,
+            "Кнопки панели инструментов",
+            WINDOW_STYLE(BS_GROUPBOX as u32),
+            Default::default(),
+            16,
+            344,
+            772,
+            86,
+            true,
+        );
+        const TB: [&str; 13] = [
+            "Назад",
+            "Вперёд",
+            "Обновить",
+            "Домой",
+            "Новая вкл.",
+            "Закрыть вкл.",
+            "☆ Закладка",
+            "Поиск",
+            "Масштаб",
+            "Загрузки",
+            "История",
+            "Закладки",
+            "Настройки",
+        ];
+        for (i, name) in TB.iter().enumerate() {
+            let id = ID_SET_TB_BASE + i as u16;
+            let x = 28 + (i % 7) as i32 * 108;
+            let y = 366 + (i / 7) as i32 * 24;
+            let h = ctrl(
+                dlg,
+                w!("BUTTON"),
+                id,
+                name,
+                WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                Default::default(),
+                x,
+                y,
+                104,
+                20,
+                true,
+            );
+            self.checks.push((id, h));
+        }
+
+        // Горячие клавиши
+        ctrl(
+            dlg,
+            w!("BUTTON"),
+            0,
+            "Горячие клавиши",
+            WINDOW_STYLE(BS_GROUPBOX as u32),
+            Default::default(),
+            16,
+            438,
+            772,
+            116,
+            true,
+        );
+        const HK: [&str; 8] = [
+            "Новая вкладка",
+            "Закрыть вкладку",
+            "Обновить",
+            "Адрес",
+            "Найти на странице",
+            "Масштаб +",
+            "Масштаб −",
+            "Масштаб 0",
+        ];
+        for (i, name) in HK.iter().enumerate() {
+            let col = (i / 4) as i32;
+            let row = (i % 4) as i32;
+            let x_lbl = 28 + col * 372;
+            let x_ed = x_lbl + 148;
+            let y = 460 + row * 24;
+            lbl(x_lbl, y + 2, 144, name);
+            let ed = ctrl(
+                dlg,
+                w!("EDIT"),
+                ID_SET_HK_BASE + (i as u16) * 2 + 1,
+                "",
+                WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_EX_CLIENTEDGE,
+                x_ed,
+                y,
+                210,
+                22,
+                true,
+            );
+            self.hotkeys[i] = ed;
+        }
+
+        // Списки фильтров
+        ctrl(
+            dlg,
+            w!("BUTTON"),
+            0,
+            "Списки фильтров (только HTTPS-адреса)",
+            WINDOW_STYLE(BS_GROUPBOX as u32),
+            Default::default(),
+            16,
+            562,
+            772,
+            148,
+            true,
+        );
+        self.list_url = ctrl(
+            dlg,
+            w!("EDIT"),
+            ID_SET_FL_URL,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_EX_CLIENTEDGE,
+            28,
+            584,
+            744,
+            22,
+            true,
+        );
+        self.list_hwnd = ctrl(
+            dlg,
+            w!("LISTBOX"),
+            ID_SET_FL_LIST,
+            "",
+            WS_TABSTOP
+                | WS_VSCROLL
+                | WS_HSCROLL
+                | WS_BORDER
+                | WINDOW_STYLE(LBS_NOTIFY as u32)
+                | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
+            Default::default(),
+            28,
+            610,
+            744,
+            62,
+            true,
+        );
+        let mk_btn = |id: u16, x: i32, text: &str| {
+            ctrl(
+                dlg,
+                w!("BUTTON"),
+                id,
+                text,
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                x,
+                676,
+                108,
+                24,
+                true,
+            )
+        };
+        mk_btn(ID_SET_FL_ADD, 28, "Добавить");
+        mk_btn(ID_SET_FL_TOGGLE, 144, "Вкл/Выкл");
+        mk_btn(ID_SET_FL_UPDATE, 260, "Обновить");
+        mk_btn(ID_SET_FL_UPDALL, 376, "Обновить все");
+        mk_btn(ID_SET_FL_DEL, 492, "Удалить");
+
+        // Нижние кнопки
+        let bottom = r.bottom - 36;
+        let mk_cmd = |id: u16, x: i32, w: i32, text: &str| {
+            ctrl(
+                dlg,
+                w!("BUTTON"),
+                id,
+                text,
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                x,
+                bottom,
+                w,
+                26,
+                true,
+            )
+        };
+        mk_cmd(ID_SET_OK, 16, 120, "Сохранить");
+        mk_cmd(ID_SET_RESET, 142, 110, "Сбросить");
+        mk_cmd(ID_SET_EXPORT, 258, 120, "Экспорт…");
+        mk_cmd(ID_SET_IMPORT, 384, 120, "Импорт…");
+        mk_cmd(ID_SET_CANCEL, 510, 110, "Отмена");
+
+        // Начальное заполнение из текущих настроек.
+        let base = self.base.clone();
+        self.fill(&base);
+    }
+
+    fn reload_lists(&mut self) {
+        let lists = self.store.borrow().list_filter_lists().unwrap_or_default();
+        lb_reset(self.list_hwnd);
+        for l in &lists {
+            let line = format!(
+                "{} — {}{}",
+                l.name,
+                l.url,
+                if l.enabled { "  [вкл]" } else { "  [выкл]" }
+            );
+            lb_add(self.list_hwnd, &line);
+        }
+        self.lists = lists;
+    }
+
+    fn fill(&mut self, s: &Settings) {
+        set_text(self.home, &s.home_page);
+        set_text(self.search, &s.search_template);
+        set_text(self.folder, &s.download_folder);
+        set_text(self.minutes, &s.unload_after_minutes.to_string());
+        combo_select(
+            self.theme,
+            match s.theme {
+                ThemeMode::System => 0,
+                ThemeMode::Light => 1,
+                ThemeMode::Dark => 2,
+            },
+        );
+        combo_select(
+            self.darkpage,
+            match s.dark_mode {
+                DarkMode::Off => 0,
+                DarkMode::System => 1,
+                DarkMode::Always => 2,
+            },
+        );
+        unsafe {
+            SendMessageW(self.accent, CB_RESETCONTENT, None, None);
+        }
+        for c in ACCENT_PALETTE {
+            combo_add(self.accent, c);
+        }
+        let mut idx = ACCENT_PALETTE
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(&s.accent_color));
+        if idx.is_none() {
+            combo_add(self.accent, &s.accent_color);
+            idx = Some(ACCENT_PALETTE.len());
+        }
+        combo_select(self.accent, idx.unwrap_or(0));
+
+        for (id, h) in &self.checks {
+            let on = match *id {
+                ID_SET_ADBLOCK => s.adblock_enabled,
+                ID_SET_GPU => s.hardware_acceleration,
+                ID_SET_SUSPEND => s.suspend_inactive_tabs,
+                ID_SET_UNLOAD => s.unload_inactive_tabs,
+                ID_SET_ASKDL => s.ask_before_download,
+                ID_SET_EXT => s.confirm_external_protocols,
+                430 => s.toolbar.back,
+                431 => s.toolbar.forward,
+                432 => s.toolbar.reload,
+                433 => s.toolbar.home,
+                434 => s.toolbar.new_tab,
+                435 => s.toolbar.close_tab,
+                436 => s.toolbar.bookmark,
+                437 => s.toolbar.find,
+                438 => s.toolbar.zoom,
+                439 => s.toolbar.downloads,
+                440 => s.toolbar.history,
+                441 => s.toolbar.bookmarks,
+                442 => s.toolbar.settings,
+                _ => false,
+            };
+            set_check(*h, on);
+        }
+
+        let hk: [&String; 8] = [
+            &s.hotkeys.new_tab,
+            &s.hotkeys.close_tab,
+            &s.hotkeys.reload,
+            &s.hotkeys.address,
+            &s.hotkeys.find,
+            &s.hotkeys.zoom_in,
+            &s.hotkeys.zoom_out,
+            &s.hotkeys.zoom_reset,
+        ];
+        for (i, h) in self.hotkeys.iter().enumerate() {
+            set_text(*h, hk[i]);
+        }
+        self.reload_lists();
+    }
+
+    fn build(&self, dlg: HWND) -> Option<Settings> {
+        let mut s = self.base.clone();
+        s.home_page = get_text(self.home);
+        s.search_template = get_text(self.search);
+        s.download_folder = get_text(self.folder);
+        s.unload_after_minutes = get_text(self.minutes).trim().parse().unwrap_or(30);
+        s.theme = match combo_sel(self.theme) {
+            Some(1) => ThemeMode::Light,
+            Some(2) => ThemeMode::Dark,
+            _ => ThemeMode::System,
+        };
+        s.dark_mode = match combo_sel(self.darkpage) {
+            Some(2) => DarkMode::Always,
+            Some(1) => DarkMode::System,
+            _ => DarkMode::Off,
+        };
+        if let Some(i) = combo_sel(self.accent) {
+            let t = combo_text(self.accent, i);
+            if !t.is_empty() {
+                s.accent_color = t;
+            }
+        }
+        for (id, h) in &self.checks {
+            let on = get_check(*h);
+            match *id {
+                ID_SET_ADBLOCK => s.adblock_enabled = on,
+                ID_SET_GPU => s.hardware_acceleration = on,
+                ID_SET_SUSPEND => s.suspend_inactive_tabs = on,
+                ID_SET_UNLOAD => s.unload_inactive_tabs = on,
+                ID_SET_ASKDL => s.ask_before_download = on,
+                ID_SET_EXT => s.confirm_external_protocols = on,
+                430 => s.toolbar.back = on,
+                431 => s.toolbar.forward = on,
+                432 => s.toolbar.reload = on,
+                433 => s.toolbar.home = on,
+                434 => s.toolbar.new_tab = on,
+                435 => s.toolbar.close_tab = on,
+                436 => s.toolbar.bookmark = on,
+                437 => s.toolbar.find = on,
+                438 => s.toolbar.zoom = on,
+                439 => s.toolbar.downloads = on,
+                440 => s.toolbar.history = on,
+                441 => s.toolbar.bookmarks = on,
+                442 => s.toolbar.settings = on,
+                _ => {}
+            }
+        }
+        s.hotkeys.new_tab = get_text(self.hotkeys[0]);
+        s.hotkeys.close_tab = get_text(self.hotkeys[1]);
+        s.hotkeys.reload = get_text(self.hotkeys[2]);
+        s.hotkeys.address = get_text(self.hotkeys[3]);
+        s.hotkeys.find = get_text(self.hotkeys[4]);
+        s.hotkeys.zoom_in = get_text(self.hotkeys[5]);
+        s.hotkeys.zoom_out = get_text(self.hotkeys[6]);
+        s.hotkeys.zoom_reset = get_text(self.hotkeys[7]);
+
+        let names = [
+            "новая вкладка",
+            "закрыть вкладку",
+            "обновить",
+            "адрес",
+            "поиск",
+            "масштаб +",
+            "масштаб −",
+            "масштаб 0",
+        ];
+        let specs = [
+            s.hotkeys.new_tab.as_str(),
+            s.hotkeys.close_tab.as_str(),
+            s.hotkeys.reload.as_str(),
+            s.hotkeys.address.as_str(),
+            s.hotkeys.find.as_str(),
+            s.hotkeys.zoom_in.as_str(),
+            s.hotkeys.zoom_out.as_str(),
+            s.hotkeys.zoom_reset.as_str(),
+        ];
+        for (name, spec) in names.iter().zip(specs.iter()) {
+            if hotkeys::parse(spec).is_none() {
+                msgbox(
+                    dlg,
+                    &format!(
+                        "Неверная горячая клавиша ({name}): «{spec}».\n\nПримеры: Ctrl+T, Ctrl+Shift+W, Alt+Left, F5, Ctrl+Plus."
+                    ),
+                );
+                return None;
+            }
+        }
+        Some(s.migrated())
+    }
+
+    fn add_list(&mut self, dlg: HWND) {
+        let url = get_text(self.list_url).trim().to_string();
+        if !url.starts_with("https://") {
+            msgbox(dlg, "Укажите официальный адрес списка по HTTPS (https://…).");
+            return;
+        }
+        let host = url::Url::parse(&url)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+        let Some(host) = host else {
+            msgbox(dlg, "Некорректный URL.");
+            return;
+        };
+        if let Err(e) = self.store.borrow().upsert_filter_list(&host, &url, true, "") {
+            msgbox(dlg, &format!("Не удалось добавить: {e}"));
+            return;
+        }
+        set_text(self.list_url, "");
+        self.reload_lists();
+    }
+
+    fn toggle_list(&mut self, dlg: HWND) {
+        let Some(i) = lb_sel(self.list_hwnd) else {
+            msgbox(dlg, "Выберите список в списке.");
+            return;
+        };
+        if let Some(l) = self.lists.get(i) {
+            let _ = self.store.borrow().set_filter_enabled(l.id, !l.enabled);
+        }
+        self.reload_lists();
+    }
+
+    fn delete_list(&mut self, dlg: HWND) {
+        let Some(i) = lb_sel(self.list_hwnd) else {
+            msgbox(dlg, "Выберите список в списке.");
+            return;
+        };
+        let res = unsafe {
+            MessageBoxW(
+                Some(dlg),
+                w!("Удалить выбранный список фильтров?"),
+                w!("Подтверждение"),
+                MB_YESNO | MB_ICONQUESTION,
+            )
+        };
+        if res != IDYES {
+            return;
+        }
+        if let Some(l) = self.lists.get(i) {
+            let _ = self.store.borrow().delete_filter_list(l.id);
+        }
+        self.reload_lists();
+    }
+
+    fn update_sel(&self, dlg: HWND) {
+        let Some(i) = lb_sel(self.list_hwnd) else {
+            msgbox(dlg, "Выберите список в списке.");
+            return;
+        };
+        let Some(l) = self.lists.get(i).cloned() else {
+            return;
+        };
+        spawn_list_update(self.data_path.clone(), l.id, l.url);
+    }
+
+    fn update_all(&self) {
+        spawn_filter_update(self.data_path.clone());
+    }
+}
+
+fn spawn_list_update(path: PathBuf, id: i64, url: String) {
+    std::thread::spawn(move || {
+        if let Ok(s2) = Store::open(&path) {
+            let out = filters::update_list(&s2, id, &url);
+            if let Some(h) = main_hwnd() {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(h),
+                        WM_FILTERS_UPDATED,
+                        WPARAM(if out.ok { 1 } else { 0 }),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    });
+}
+
+fn spawn_filter_update(path: PathBuf) {
+    std::thread::spawn(move || {
+        if let Ok(s2) = Store::open(&path) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            filters::update_all_enabled(s2, tx);
+            let mut ok = 0usize;
+            while let Ok(o) = rx.try_recv() {
+                if o.ok {
+                    ok += 1;
+                }
+            }
+            if let Some(h) = main_hwnd() {
+                unsafe {
+                    let _ = PostMessageW(Some(h), WM_FILTERS_UPDATED, WPARAM(ok), LPARAM(0));
+                }
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            let state = cs.lpCreateParams as *mut SettingsState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            (*state).build_controls(hwnd);
+            apply_dark_to_dialog(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p == 0 {
+                return LRESULT(0);
+            }
+            let state = &mut *(p as *mut SettingsState);
+            match id {
+                ID_SET_OK => {
+                    if let Some(s) = state.build(hwnd) {
+                        *state.outcome.borrow_mut() = Some(s);
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                ID_SET_RESET => {
+                    let d = Settings::default();
+                    state.base = d.clone();
+                    state.fill(&d);
+                }
+                ID_SET_EXPORT => {
+                    if let Some(s) = state.build(hwnd) {
+                        let json = s.to_json().unwrap_or_default();
+                        if let Some(path) = pick_file(
+                            hwnd,
+                            true,
+                            "Экспорт настроек",
+                            "JSON (*.json)\0*.json\0\0",
+                            "strizh-settings.json",
+                        ) {
+                            match std::fs::write(&path, json) {
+                                Ok(()) => msgbox(hwnd, "Настройки экспортированы."),
+                                Err(e) => msgbox(hwnd, &format!("Ошибка записи: {e}")),
+                            }
+                        }
+                    }
+                }
+                ID_SET_IMPORT => {
+                    if let Some(path) = pick_file(
+                        hwnd,
+                        false,
+                        "Импорт настроек",
+                        "JSON (*.json)\0*.json\0\0",
+                        "",
+                    ) {
+                        let result = std::fs::read_to_string(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|t| Settings::from_json(&t).map_err(|e| e.to_string()));
+                        match result {
+                            Ok(s) => {
+                                state.base = s.clone();
+                                state.fill(&s);
+                            }
+                            Err(e) => msgbox(hwnd, &format!("Не удалось импортировать: {e}")),
+                        }
+                    }
+                }
+                ID_SET_CANCEL => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                ID_SET_FL_ADD => state.add_list(hwnd),
+                ID_SET_FL_TOGGLE => state.toggle_list(hwnd),
+                ID_SET_FL_UPDATE => state.update_sel(hwnd),
+                ID_SET_FL_UPDALL => state.update_all(),
+                ID_SET_FL_DEL => state.delete_list(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(p as *mut SettingsState));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn show_settings_dialog(
+    owner: HWND,
+    base: &Settings,
+    store: Rc<RefCell<Store>>,
+    data_path: PathBuf,
+) -> Option<Settings> {
+    register_class(w!("StrizhSettings"), Some(settings_wnd_proc));
+    let outcome: Rc<RefCell<Option<Settings>>> = Rc::new(RefCell::new(None));
+    let state = Box::new(SettingsState {
+        outcome: outcome.clone(),
+        base: base.clone(),
+        store,
+        data_path,
+        home: null_hwnd(),
+        search: null_hwnd(),
+        folder: null_hwnd(),
+        minutes: null_hwnd(),
+        theme: null_hwnd(),
+        darkpage: null_hwnd(),
+        accent: null_hwnd(),
+        list_url: null_hwnd(),
+        list_hwnd: null_hwnd(),
+        checks: Vec::new(),
+        hotkeys: [null_hwnd(); 8],
+        lists: Vec::new(),
+    });
+    let ptr = Box::into_raw(state);
+    let Some(dlg) = create_dialog(
+        owner,
+        w!("StrizhSettings"),
+        w!("Настройки — Стриж"),
+        820,
+        800,
+        ptr as *mut c_void,
+    ) else {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+        return None;
+    };
+    run_modal(owner, dlg);
+    outcome.borrow_mut().take()
+}
+
+// ---------------------------------------------------------------------------
+// Диалог «Закладки»
+// ---------------------------------------------------------------------------
+
+struct BookmarksState {
+    outcome: Rc<RefCell<Option<String>>>,
+    store: Rc<RefCell<Store>>,
+    entries: Vec<Bookmark>,
+    list: HWND,
+}
+
+impl BookmarksState {
+    fn reload(&mut self) {
+        self.entries = self.store.borrow().list_bookmarks().unwrap_or_default();
+        lb_reset(self.list);
+        for b in &self.entries {
+            let line = if b.title.is_empty() {
+                b.url.clone()
+            } else {
+                format!("{} — {}", b.title, b.url)
+            };
+            lb_add(self.list, &line);
+        }
+    }
+
+    fn open(&mut self, dlg: HWND) {
+        let Some(i) = lb_sel(self.list) else {
+            return;
+        };
+        if let Some(b) = self.entries.get(i) {
+            *self.outcome.borrow_mut() = Some(b.url.clone());
+            let _ = DestroyWindow(dlg);
+        }
+    }
+
+    fn delete(&mut self, dlg: HWND) {
+        let Some(i) = lb_sel(self.list) else {
+            msgbox(dlg, "Выберите закладку.");
+            return;
+        };
+        if let Some(b) = self.entries.get(i) {
+            let _ = self.store.borrow().delete_bookmark(b.id);
+        }
+        self.reload();
+    }
+}
+
+unsafe extern "system" fn bookmarks_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            let state = cs.lpCreateParams as *mut BookmarksState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            let r = client_rect(hwnd);
+            (*state).list = ctrl(
+                hwnd,
+                w!("LISTBOX"),
+                ID_BM_LIST,
+                "",
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | WS_HSCROLL
+                    | WS_BORDER
+                    | WINDOW_STYLE(LBS_NOTIFY as u32)
+                    | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
+                Default::default(),
+                12,
+                12,
+                r.right - 24,
+                r.bottom - 70,
+                true,
+            );
+            let by = r.bottom - 38;
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_BM_OPEN,
+                "Открыть",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                12,
+                by,
+                110,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_BM_DEL,
+                "Удалить",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                130,
+                by,
+                110,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_BM_CLOSE,
+                "Закрыть",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                r.right - 122,
+                by,
+                110,
+                26,
+                true,
+            );
+            (*state).reload();
+            apply_dark_to_dialog(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p == 0 {
+                return LRESULT(0);
+            }
+            let state = &mut *(p as *mut BookmarksState);
+            match id {
+                ID_BM_OPEN => state.open(hwnd),
+                ID_BM_DEL => state.delete(hwnd),
+                ID_BM_CLOSE => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                ID_BM_LIST if code == LBN_DBLCLK => state.open(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(p as *mut BookmarksState));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn show_bookmarks_dialog(owner: HWND, store: Rc<RefCell<Store>>) -> Option<String> {
+    register_class(w!("StrizhBookmarks"), Some(bookmarks_wnd_proc));
+    let outcome: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let state = Box::new(BookmarksState {
+        outcome: outcome.clone(),
+        store,
+        entries: Vec::new(),
+        list: null_hwnd(),
+    });
+    let ptr = Box::into_raw(state);
+    let Some(dlg) = create_dialog(
+        owner,
+        w!("StrizhBookmarks"),
+        w!("Закладки — Стриж"),
+        680,
+        440,
+        ptr as *mut c_void,
+    ) else {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+        return None;
+    };
+    run_modal(owner, dlg);
+    outcome.borrow_mut().take()
+}
+
+// ---------------------------------------------------------------------------
+// Диалог «История»
+// ---------------------------------------------------------------------------
+
+struct HistoryState {
+    outcome: Rc<RefCell<Option<String>>>,
+    store: Rc<RefCell<Store>>,
+    entries: Vec<HistoryEntry>,
+    list: HWND,
+}
+
+impl HistoryState {
+    fn reload(&mut self) {
+        self.entries = self.store.borrow().list_history(500).unwrap_or_default();
+        lb_reset(self.list);
+        for h in &self.entries {
+            let line = if h.title.is_empty() {
+                format!("{}  ·  {}", h.visited_at, h.url)
+            } else {
+                format!("{}  ·  {}  —  {}", h.visited_at, h.title, h.url)
+            };
+            lb_add(self.list, &line);
+        }
+    }
+
+    fn open(&mut self, dlg: HWND) {
+        let Some(i) = lb_sel(self.list) else {
+            return;
+        };
+        if let Some(h) = self.entries.get(i) {
+            *self.outcome.borrow_mut() = Some(h.url.clone());
+            let _ = DestroyWindow(dlg);
+        }
+    }
+
+    fn clear(&mut self, dlg: HWND) {
+        let res = unsafe {
+            MessageBoxW(
+                Some(dlg),
+                w!("Очистить всю историю просмотра?"),
+                w!("Подтверждение"),
+                MB_YESNO | MB_ICONQUESTION,
+            )
+        };
+        if res == IDYES {
+            let _ = self.store.borrow().clear_history();
+            self.reload();
+        }
+    }
+}
+
+unsafe extern "system" fn history_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            let state = cs.lpCreateParams as *mut HistoryState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            let r = client_rect(hwnd);
+            (*state).list = ctrl(
+                hwnd,
+                w!("LISTBOX"),
+                ID_HI_LIST,
+                "",
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | WS_HSCROLL
+                    | WS_BORDER
+                    | WINDOW_STYLE(LBS_NOTIFY as u32)
+                    | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
+                Default::default(),
+                12,
+                12,
+                r.right - 24,
+                r.bottom - 70,
+                true,
+            );
+            let by = r.bottom - 38;
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_HI_OPEN,
+                "Открыть",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                12,
+                by,
+                110,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_HI_CLEAR,
+                "Очистить",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                130,
+                by,
+                110,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_HI_CLOSE,
+                "Закрыть",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                r.right - 122,
+                by,
+                110,
+                26,
+                true,
+            );
+            (*state).reload();
+            apply_dark_to_dialog(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p == 0 {
+                return LRESULT(0);
+            }
+            let state = &mut *(p as *mut HistoryState);
+            match id {
+                ID_HI_OPEN => state.open(hwnd),
+                ID_HI_CLEAR => state.clear(hwnd),
+                ID_HI_CLOSE => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                ID_HI_LIST if code == LBN_DBLCLK => state.open(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(p as *mut HistoryState));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn show_history_dialog(owner: HWND, store: Rc<RefCell<Store>>) -> Option<String> {
+    register_class(w!("StrizhHistory"), Some(history_wnd_proc));
+    let outcome: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let state = Box::new(HistoryState {
+        outcome: outcome.clone(),
+        store,
+        entries: Vec::new(),
+        list: null_hwnd(),
+    });
+    let ptr = Box::into_raw(state);
+    let Some(dlg) = create_dialog(
+        owner,
+        w!("StrizhHistory"),
+        w!("История — Стриж"),
+        700,
+        460,
+        ptr as *mut c_void,
+    ) else {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+        return None;
+    };
+    run_modal(owner, dlg);
+    outcome.borrow_mut().take()
+}
+
+// ---------------------------------------------------------------------------
+// Диалог «Загрузки»
+// ---------------------------------------------------------------------------
+
+struct DownloadsState {
+    entries: Vec<DownloadEntry>,
+    list: HWND,
+}
+
+impl DownloadsState {
+    fn reload(&mut self, store: &Rc<RefCell<Store>>) {
+        self.entries = store.borrow().list_downloads().unwrap_or_default();
+        lb_reset(self.list);
+        for d in &self.entries {
+            let line = format!("[{}] {}  —  {}", d.status, d.started_at, d.path);
+            lb_add(self.list, &line);
+        }
+    }
+}
+
+unsafe extern "system" fn downloads_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            let state = cs.lpCreateParams as *mut DownloadsState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            let r = client_rect(hwnd);
+            (*state).list = ctrl(
+                hwnd,
+                w!("LISTBOX"),
+                ID_DL_LIST,
+                "",
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | WS_HSCROLL
+                    | WS_BORDER
+                    | WINDOW_STYLE(LBS_NOTIFY as u32)
+                    | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
+                Default::default(),
+                12,
+                12,
+                r.right - 24,
+                r.bottom - 70,
+                true,
+            );
+            let by = r.bottom - 38;
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_DL_OPEN,
+                "Открыть файл",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                12,
+                by,
+                130,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_DL_SHOW,
+                "Показать в папке",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                150,
+                by,
+                150,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_DL_CLOSE,
+                "Закрыть",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                r.right - 122,
+                by,
+                110,
+                26,
+                true,
+            );
+            apply_dark_to_dialog(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p == 0 {
+                return LRESULT(0);
+            }
+            let state = &mut *(p as *mut DownloadsState);
+            let sel = lb_sel(state.list).and_then(|i| state.entries.get(i).map(|d| d.path.clone()));
+            match id {
+                ID_DL_OPEN => {
+                    if let Some(path) = sel {
+                        let _ = ShellExecuteW(
+                            Some(hwnd),
+                            w!("open"),
+                            &HSTRING::from(path.as_str()),
+                            None::<&PCWSTR>,
+                            None::<&PCWSTR>,
+                            SW_SHOWNORMAL,
+                        );
+                    } else {
+                        msgbox(hwnd, "Выберите загрузку.");
+                    }
+                }
+                ID_DL_SHOW => {
+                    if let Some(path) = sel {
+                        let params = format!("/select,\"{path}\"");
+                        let _ = ShellExecuteW(
+                            Some(hwnd),
+                            w!("open"),
+                            w!("explorer.exe"),
+                            &HSTRING::from(params.as_str()),
+                            None::<&PCWSTR>,
+                            SW_SHOWNORMAL,
+                        );
+                    } else {
+                        msgbox(hwnd, "Выберите загрузку.");
+                    }
+                }
+                ID_DL_CLOSE => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(p as *mut DownloadsState));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn show_downloads_dialog(owner: HWND, store: Rc<RefCell<Store>>) {
+    register_class(w!("StrizhDownloads"), Some(downloads_wnd_proc));
+    let state = Box::new(DownloadsState {
+        entries: Vec::new(),
+        list: null_hwnd(),
+    });
+    let ptr = Box::into_raw(state);
+    let Some(dlg) = create_dialog(
+        owner,
+        w!("StrizhDownloads"),
+        w!("Загрузки — Стриж"),
+        700,
+        440,
+        ptr as *mut c_void,
+    ) else {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+        return;
+    };
+    unsafe {
+        let p = GetWindowLongPtrW(dlg, GWLP_USERDATA);
+        if p != 0 {
+            (*(p as *mut DownloadsState)).reload(&store);
+        }
+    }
+    run_modal(owner, dlg);
+}
+
+// ---------------------------------------------------------------------------
+// Точка входа
+// ---------------------------------------------------------------------------
+
+pub fn run() -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok();
+    }
+
+    let data_dir = store::default_data_dir();
+    let db_path = data_dir.join("strizh.db");
+    let store_obj = Store::open(&db_path).map_err(|e| format!("база данных: {e}"))?;
+    let settings0 = store_obj.load_settings().unwrap_or_default().migrated();
+    *settings::global()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = settings0.clone();
+
+    // Первый запуск: официальный HTTPS-список EasyList (можно удалить
+    // или заменить в настройках — больше список никогда не добавляется сам).
+    if store_obj.meta_get("seeded").ok().flatten().is_none() {
+        let _ = store_obj.upsert_filter_list(
+            "EasyList",
+            "https://easylist.to/easylist/easylist.txt",
+            true,
+            "",
+        );
+        let _ = store_obj.meta_set("seeded", "1");
+    }
+
+    // Проверка WebView2 Runtime до создания интерфейса.
+    if crate::webview::Browser::runtime_version().is_none() {
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                w!("Для работы Стрижа требуется Microsoft Edge WebView2 Runtime (Evergreen).\n\nНажмите «ОК», чтобы открыть страницу установки. Установите рантайм и запустите Стриж повторно."),
+                w!("Стриж — не найден WebView2"),
+                MB_OK | MB_ICONWARNING,
+            );
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                w!("https://go.microsoft.com/fwlink/p/?LinkId=2124703"),
+                None::<&PCWSTR>,
+                None::<&PCWSTR>,
+                SW_SHOWNORMAL,
+            );
+        }
+        return Err("не установлен WebView2 Runtime".into());
+    }
+
+    let hinstance = unsafe {
+        let h = GetModuleHandleW(None::<&PCWSTR>).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        HINSTANCE(h.0)
+    };
+
+    register_class(w!("StrizhMain"), Some(main_wnd_proc));
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("StrizhMain"),
+            w!("Стриж"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1280,
+            860,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .map_err(|e| format!("создание окна: {e}"))?
+    };
+    let _ = MAIN_HWND.set(hwnd);
+
+    // Элементы управления.
+    let addr = ctrl(
+        hwnd,
+        w!("EDIT"),
+        IDC_ADDR,
+        "",
+        WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_EX_CLIENTEDGE,
+        0,
+        0,
+        200,
+        24,
+        true,
+    );
+    let tabs = ctrl(
+        hwnd,
+        w!("SysTabControl32"),
+        IDC_TABS,
+        "",
+        WS_TABSTOP,
+        Default::default(),
+        4,
+        36,
+        800,
+        26,
+        true,
+    );
+    let status = ctrl(
+        hwnd,
+        w!("STATIC"),
+        IDC_STATUS,
+        "",
+        Default::default(),
+        Default::default(),
+        0,
+        0,
+        100,
+        22,
+        true,
+    );
+    let viewport = ctrl(
+        hwnd,
+        w!("STATIC"),
+        IDC_VIEWPORT,
+        "",
+        Default::default(),
+        Default::default(),
+        0,
+        0,
+        100,
+        100,
+        true,
+    );
+    let find_edit = ctrl(
+        hwnd,
+        w!("EDIT"),
+        IDC_FIND_EDIT,
+        "",
+        WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_EX_CLIENTEDGE,
+        0,
+        0,
+        200,
+        24,
+        false,
+    );
+    let find_go = ctrl(
+        hwnd,
+        w!("BUTTON"),
+        CMD_FIND_NEXT,
+        "Найти",
+        WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        Default::default(),
+        0,
+        0,
+        76,
+        24,
+        false,
+    );
+    let find_prev = ctrl(
+        hwnd,
+        w!("BUTTON"),
+        CMD_FIND_PREV,
+        "←",
+        WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        Default::default(),
+        0,
+        0,
+        34,
+        24,
+        false,
+    );
+    let find_next = ctrl(
+        hwnd,
+        w!("BUTTON"),
+        CMD_FIND_NEXT,
+        "→",
+        WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        Default::default(),
+        0,
+        0,
+        34,
+        24,
+        false,
+    );
+    let find_close = ctrl(
+        hwnd,
+        w!("BUTTON"),
+        CMD_FIND_CLOSE,
+        "✕",
+        WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        Default::default(),
+        0,
+        0,
+        34,
+        24,
+        false,
+    );
+
+    unsafe {
+        let _ = SetWindowSubclass(addr, Some(addr_subclass), 1, hwnd.0 as usize);
+        let _ = SetWindowSubclass(find_edit, Some(find_subclass), 2, hwnd.0 as usize);
+    }
+
+    let menu = build_menu()?;
+    unsafe {
+        let _ = SetMenu(hwnd, Some(menu));
+    }
+
+    // Окружение WebView2 и приложение.
+    let env = Browser::create_environment(&data_dir.join("EBWebView"), &settings0)?;
+    let queue: Rc<RefCell<Vec<TabEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::new(PostSink {
+        hwnd,
+        queue: queue.clone(),
+    });
+    let store_rc = Rc::new(RefCell::new(store_obj));
+    let accent = parse_accent(&settings0.accent_color);
+    let mut app = Box::new(App {
+        hwnd,
+        viewport,
+        addr,
+        tabs,
+        status,
+        zoom_label: null_hwnd(),
+        find_edit,
+        find_controls: vec![find_edit, find_go, find_prev, find_next, find_close],
+        toolbar_left: Vec::new(),
+        toolbar_right: Vec::new(),
+        tab_row_btns: Vec::new(),
+        browser: Browser::new(
+            env,
+            viewport,
+            store_rc.clone(),
+            settings0.clone(),
+            sink,
+        ),
+        store: store_rc,
+        settings: settings0.clone(),
+        accel: None,
+        events: queue,
+        zoom: HashMap::new(),
+        last_active: HashMap::new(),
+        last_history: HashMap::new(),
+        find_visible: false,
+        status_hint: None,
+        accent,
+        accent_brush: unsafe { CreateSolidBrush(accent) },
+        data_path: db_path.clone(),
+    });
+
+    app.browser.set_adblock_enabled(app.settings.adblock_enabled);
+    app.browser
+        .adblocker
+        .set_exceptions(app.settings.site_adblock_exceptions.clone());
+    let _ = app
+        .browser
+        .adblocker
+        .rebuild_from_store(&app.store.borrow());
+    app.rebuild_accel();
+    app.rebuild_toolbar();
+    app.apply_theme();
+    app.update_timer();
+    app.sync_menu_checks();
+
+    let ptr = Box::into_raw(app);
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+    }
+    let app = unsafe { &mut *ptr };
+    if let Err(e) = app.browser.create_tab(Some(&settings0.home_page)) {
+        app.status_hint = Some(e);
+    }
+    app.zoom.insert(app.browser.active, 1.0);
+    app.refresh_tab_views();
+
+    // Фоновое обновление списков фильтров: отдельный поток, отдельное
+    // соединение с БД; главный поток только пересобирает движок по WM_APP+1.
+    spawn_filter_update(db_path.clone());
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    if let Some(t) = app.browser.active_tab() {
+        unsafe {
+            let _ = t.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+    }
+
+    // Цикл сообщений.
+    let mut msg = MSG::default();
+    loop {
+        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+        if r <= 0 {
+            break;
+        }
+        let accel = unsafe {
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p != 0 {
+                (*(p as *const App)).accel
+            } else {
+                None
+            }
+        };
+        let handled = match accel {
+            Some(a) => unsafe { TranslateAcceleratorW(hwnd, a, &msg) } != 0,
+            None => false,
+        };
+        if handled {
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accent_parses_hex() {
+        assert_eq!(parse_accent("#2f6fed"), COLORREF(0x00ED_6F_2F));
+        assert_eq!(parse_accent("c0392b"), COLORREF(0x002B_39_C0));
+        assert_eq!(parse_accent("bad"), COLORREF(0x00ED_6F_2F));
+    }
+
+    #[test]
+    fn host_list_matching() {
+        let list = vec!["example.com".to_string()];
+        assert!(list_has_host(&list, "example.com"));
+        assert!(list_has_host(&list, "www.example.com"));
+        assert!(!list_has_host(&list, "notexample.com"));
+        assert!(!list_has_host(&list, "other.org"));
+    }
+
+    #[test]
+    fn commands_stay_below_control_ids() {
+        assert!(CMD_ZOOM_LABEL < IDC_ADDR);
+        assert!(ID_SET_CANCEL < ID_BM_LIST);
+    }
+}
