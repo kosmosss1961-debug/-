@@ -23,8 +23,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, GetStockObject, GetSysColorBrush, SetBkColor, SetBkMode,
-    SetTextColor, COLOR_BTNFACE, DEFAULT_GUI_FONT, HBRUSH, HGDIOBJ, HDC, TRANSPARENT,
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, GetStockObject, GetSysColorBrush,
+    LOGFONTW, SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE, DEFAULT_GUI_FONT, HBRUSH,
+    HGDIOBJ, HDC, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -232,11 +233,12 @@ fn null_hwnd() -> HWND {
 /// Шрифт интерфейса: системный, либо увеличенный при включённом
 /// «Крупном интерфейсе» (настройка применяется после перезапуска).
 fn ui_font() -> HGDIOBJ {
-    static F: OnceLock<HGDIOBJ> = OnceLock::new();
-    *F.get_or_init(|| unsafe {
+    // HGDIOBJ не Send/Sync — в статике храним дескриптор как isize.
+    static F: OnceLock<isize> = OnceLock::new();
+    let ptr = *F.get_or_init(|| unsafe {
         let large = settings::global().read().map(|s| s.ui_large).unwrap_or(false);
         if !large {
-            return GetStockObject(DEFAULT_GUI_FONT);
+            return GetStockObject(DEFAULT_GUI_FONT).0 as isize;
         }
         let mut lf = LOGFONTW::default();
         lf.lfHeight = -16; // ~12.75 pt вместо системных -11 (~8.25 pt)
@@ -247,10 +249,11 @@ fn ui_font() -> HGDIOBJ {
         let n = face.len().min(lf.lfFaceName.len());
         lf.lfFaceName[..n].copy_from_slice(&face[..n]);
         match CreateFontIndirectW(&lf) {
-            Ok(f) => HGDIOBJ(f.0),
-            Err(_) => GetStockObject(DEFAULT_GUI_FONT),
+            Ok(f) => f.0 as isize,
+            Err(_) => GetStockObject(DEFAULT_GUI_FONT).0 as isize,
         }
-    })
+    });
+    HGDIOBJ(ptr as *mut std::ffi::c_void)
 }
 
 fn set_font(h: HWND) {
@@ -2859,7 +2862,7 @@ fn spawn_filter_update(path: PathBuf) {
 
             if let Some(h) = main_hwnd() {
                 unsafe {
-                    let _ = PostMessageW(Some(h), WM_FILTERS_UPDATED, WPARAM(ok), LPARAM(ok_bytes));
+                    let _ = PostMessageW(Some(h), WM_FILTERS_UPDATED, WPARAM(ok), LPARAM(ok_bytes as isize));
                 }
             }
             if !errors.is_empty() {
@@ -4194,7 +4197,7 @@ pub fn run(incognito: bool) -> Result<(), String> {
             .meta_get("open_tabs")
             .ok()
             .flatten()
-            .and_then(|j| serde_json::from_str(&j).ok())
+            .and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok())
             .unwrap_or_default()
             .into_iter()
             .filter(|u| u.starts_with("http"))
