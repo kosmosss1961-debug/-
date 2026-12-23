@@ -39,6 +39,26 @@ jobs:
           "build=$buildExit test=$testExit clippy=$clippyExit"
           if ($buildExit -ne 0 -or $testExit -ne 0) { exit 1 }
 
+      - name: Smoke run
+        shell: pwsh
+        run: |
+          $exe = "strizh\target\release\strizh.exe"
+          if (!(Test-Path $exe)) { "нет exe: $exe"; exit 1 }
+          $out = "logs/smoke.txt"
+          $so = "logs/smoke-stdout.txt"
+          $se = "logs/smoke-stderr.txt"
+          "запуск $exe" | Out-File -Encoding utf8 $out
+          $p = Start-Process -FilePath $exe -RedirectStandardOutput $so -RedirectStandardError $se -PassThru
+          Start-Sleep -Seconds 15
+          $alive = -not $p.HasExited
+          $db = Test-Path "$env:LOCALAPPDATA\Strizh\strizh.db"
+          $ebw = Test-Path "$env:LOCALAPPDATA\Strizh\EBWebView"
+          "alive=$alive exit=$($p.ExitCode) db=$db ebwebview=$ebw" | Out-File -Append -Encoding utf8 $out
+          Get-Content $so -ErrorAction SilentlyContinue | Out-File -Append -Encoding utf8 $out
+          Get-Content $se -ErrorAction SilentlyContinue | Out-File -Append -Encoding utf8 $out
+          if ($alive) { taskkill /PID $p.Id /T /F 2>&1 | Out-File -Append -Encoding utf8 $out }
+          if (-not $alive) { "процесс завершился раньше 15 секунд"; exit 1 }
+
       - name: Publish logs
         if: always()
         shell: bash
