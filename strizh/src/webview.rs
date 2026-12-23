@@ -206,13 +206,24 @@ impl Browser {
         unsafe { tab.webview.OpenDevToolsWindow().map_err(|e| format!("DevTools: {e}")) }
     }
 
-    /// Менеджер куков (берётся с активной вкладки).
+    /// Менеджер куков (v0.39: живёт на ICoreWebView2Profile5 активной вкладки).
     pub fn cookie_manager(&self) -> Result<ICoreWebView2CookieManager, String> {
         let tab = self
             .active_tab()
             .or_else(|| self.tabs.first())
             .ok_or("нет вкладок")?;
-        unsafe { tab.webview.CookieManager().map_err(|e| format!("CookieManager: {e}")) }
+        unsafe {
+            let profile = tab
+                .webview
+                .cast::<ICoreWebView2_13>()
+                .map_err(|e| format!("ICoreWebView2_13: {e}"))?
+                .Profile()
+                .map_err(|e| format!("Profile: {e}"))?;
+            let p5 = profile
+                .cast::<ICoreWebView2Profile5>()
+                .map_err(|e| format!("ICoreWebView2Profile5: {e}"))?;
+            p5.CookieManager().map_err(|e| format!("CookieManager: {e}"))
+        }
     }
 
     /// Все куки профиля (синхронно, с прокруткой очереди сообщений).
@@ -265,6 +276,10 @@ impl Browser {
         let Some(profile) = profile else {
             return;
         };
+        // v0.39: AddBrowserExtension живёт на ICoreWebView2Profile7.
+        let Ok(profile7) = profile.cast::<ICoreWebView2Profile7>() else {
+            return;
+        };
         for entry in rd.flatten() {
             let path = entry.path();
             if !path.is_dir() {
@@ -275,7 +290,7 @@ impl Browser {
                 |_hr, _ext| Ok(()),
             ));
             unsafe {
-                let _ = profile.AddBrowserExtension(&hs, &handler);
+                let _ = profile7.AddBrowserExtension(&hs, &handler);
             }
         }
     }

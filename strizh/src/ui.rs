@@ -2167,18 +2167,19 @@ impl SettingsState {
         };
         mk_right(ID_SET_DEVTOOLS, 206, "Разрешить DevTools (F12)", self);
         mk_right(ID_SET_EXTON, 230, "Загружать расширения из папки", self);
-        self.btns.push((
-            mk_btn(
-                ID_SET_EXPOPEN,
-                "Открыть папку расширений",
-                448,
-                256,
-                336,
-                25,
-                dlg,
-            ),
+        ctrl(
+            dlg,
+            w!("BUTTON"),
             ID_SET_EXPOPEN,
-        ));
+            "Открыть папку расширений",
+            WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            Default::default(),
+            448,
+            256,
+            336,
+            25,
+            true,
+        );
 
         lbl(16, 294, 220, "Папка загрузок:");
         self.folder = ctrl(
@@ -3616,12 +3617,11 @@ fn open_extensions_folder(owner: HWND) {
         let _ = ShellExecuteW(
             Some(owner),
             w!("open"),
-            HSTRING::from(dir.to_string_lossy().to_string()),
+            &HSTRING::from(dir.to_string_lossy().to_string()),
             None::<&PCWSTR>,
             None::<&PCWSTR>,
             SW_SHOWNORMAL,
-        )
-        .ok();
+        );
     }
 }
 
