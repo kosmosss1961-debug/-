@@ -2,8 +2,9 @@ name: strizh
 
 on:
   push:
-    paths: ['strizh/**', '.github/workflows/strizh.yml']
+    branches: ['**']
     tags: ['v*']
+    paths: ['strizh/**', '.github/workflows/strizh.yml']
 
 permissions:
   contents: write
