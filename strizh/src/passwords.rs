@@ -356,7 +356,7 @@ fn read_chromium_logins(
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nillis())
+            .map(|d| d.as_millis())
             .unwrap_or(0)
     ));
     std::fs::copy(db, &tmp).map_err(|e| format!("{name}: копия Login Data: {e}"))?;
@@ -558,25 +558,29 @@ fn firefox_decrypt_login(enc: &str, master: &[u8], use_aes: bool) -> Option<Stri
         if master.len() != 32 || iv.len() != 16 {
             return None;
         }
+        let mut buf = ct.clone();
         Aes256CbcDec::new(master.into(), iv.as_slice().into())
-            .decrypt_padded_mut::<cbc::cipher::block_padding::Pkcs7>(ct)
+            .decrypt_padded_mut::<cbc::cipher::block_padding::Pkcs7>(&mut buf)
             .ok()?
+            .to_vec()
     } else {
         if master.len() != 24 || iv.len() != 8 {
             return None;
         }
+        let mut buf = ct.clone();
         Des3CbcDec::new(master.into(), iv.as_slice().into())
-            .decrypt_padded_mut::<cbc::cipher::block_padding::Pkcs7>(ct)
+            .decrypt_padded_mut::<cbc::cipher::block_padding::Pkcs7>(&mut buf)
             .ok()?
+            .to_vec()
     };
-    Some(String::from_utf8_lossy(clear).into_owned())
+    Some(String::from_utf8_lossy(&clear).into_owned())
 }
 
 /// Расшифровка PBE-записи key4.db (password-check или a11).
 /// Порядок действий — порт firepwd.py (lclevy/firepwd, GPL-2.0).
 fn pbes2_decrypt(item: &[u8], master_password: &[u8], global_salt: &[u8]) -> Result<Vec<u8>, String> {
     let outer = parse_der(item)?;
-    let outer = outer.as_seq()?;
+    let outer = outer.as_seq().ok_or("Firefox: ASN.1: не SEQUENCE")?;
     let algo = outer
         .first()
         .and_then(|n| n.as_seq())
@@ -601,7 +605,7 @@ fn pbes2_decrypt(item: &[u8], master_password: &[u8], global_salt: &[u8]) -> Res
             .first()
             .and_then(|n| n.as_seq())
             .ok_or("Firefox: ASN.1: нет PBKDF2")?;
-        if kdf.first().and_then(|n| n.as_oid()) != Some(OID_PBKDF2) {
+        if kdf.first().and_then(|n| n.as_oid()).map(|v| v.as_slice()) != Some(OID_PBKDF2) {
             return Err("Firefox: не PBKDF2".into());
         }
         let kdf_p = kdf
@@ -623,7 +627,9 @@ fn pbes2_decrypt(item: &[u8], master_password: &[u8], global_salt: &[u8]) -> Res
             .get(1)
             .and_then(|n| n.as_seq())
             .ok_or("Firefox: ASN.1: нет шифра")?;
-        if cipher_seq.first().and_then(|n| n.as_oid()) != Some(OID_AES256_CBC) {
+        if cipher_seq.first().and_then(|n| n.as_oid()).map(|v| v.as_slice())
+            != Some(OID_AES256_CBC)
+        {
             return Err("Firefox: не AES-256-CBC".into());
         }
         let iv14 = cipher_seq
@@ -644,8 +650,9 @@ fn pbes2_decrypt(item: &[u8], master_password: &[u8], global_salt: &[u8]) -> Res
         if key.len() != 32 || iv.len() != 16 {
             return Err("Firefox: неверные размеры key/iv".into());
         }
+        let mut buf = encrypted.clone();
         Aes256CbcDec::new(key.as_slice().into(), iv.as_slice().into())
-            .decrypt_padded_mut::<cbc::cipher::block_padding::Pkcs7>(encrypted)
+            .decrypt_padded_mut::<cbc::cipher::block_padding::Pkcs7>(&mut buf)
             .map_err(|e| format!("Firefox: AES-CBC: {e}"))
             .map(|v| v.to_vec())
     } else if oid == OID_PBE_3DES {
@@ -707,7 +714,7 @@ fn decrypt_moz_3des(
             // без валидации паддинга (NSS в check сравнивает raw)
             let dec =
                 cbc::Decryptor::<des::TdesEde3>::new_from_slices(&key, &iv).expect("24/8");
-            dec.decrypt_padded_unchecked_mut::<cbc::cipher::block_padding::NoPadding>(&mut clear)
+            dec.decrypt_padded_mut::<cbc::cipher::block_padding::NoPadding>(&mut clear)
                 .map(|v| v.to_vec())
                 .unwrap_or_default()
         }
@@ -898,7 +905,7 @@ mod tests {
 
     #[test]
     fn dpapi_roundtrip() {
-        let data = b"строж-контейнер-ключ-32байта-!!";
+        let data = "строж-контейнер-ключ-32байта-!!".as_bytes();
         let wrapped = dpapi_protect(data).expect("protect");
         assert_ne!(&wrapped[..], &data[..]);
         let back = dpapi_unprotect(&wrapped).expect("unprotect");
@@ -913,7 +920,7 @@ mod tests {
         let plain = b"https://site.test|user|pass";
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
         let sealed = cipher
-            .encrypt(Nonce::from_slice(nonce), plain.as_slice())
+            .encrypt(Nonce::from_slice(&nonce), plain.as_slice())
             .unwrap();
         let mut blob = b"v10".to_vec();
         blob.extend_from_slice(&nonce);
