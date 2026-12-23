@@ -89,6 +89,10 @@ const CMD_DEVTOOLS: u16 = 29; // DevTools активной вкладки (F12)
 const CMD_COOKIES: u16 = 30; // менеджер куков
 const CMD_EXTFOLDER: u16 = 31; // папка расширений в Проводнике
 const CMD_PASSWORDS: u16 = 32; // менеджер паролей
+const CMD_TAB_1: u16 = 33; // Ctrl+1…Ctrl+8 — прямой переход к вкладке (33..=40)
+const CMD_TAB_8: u16 = 40;
+const CMD_NEW_WINDOW: u16 = 41; // новое окно (Ctrl+N)
+const CMD_INCOGNITO: u16 = 42; // новое окно в режиме инкогнито (Ctrl+Shift+N)
 const CMD_ZOOM_LABEL: u16 = 199; // надпись масштаба (никогда не диспетчеризуется)
 
 // Идентификаторы элементов главного окна (>= 200)
@@ -104,6 +108,9 @@ const WM_FILTERS_UPDATED: u32 = WM_APP + 1; // фоновое обновлени
 const WM_FILL_PASSWORD: u32 = WM_APP + 2; // «Заполнить на странице» из диалога паролей
 /// Очередь заливки пароля в активную вкладку (из модального диалога).
 static PENDING_FILL: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// Режим инкогнито текущего процесса: временный профиль, без истории.
+pub static INCOGNITO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const TIMER_UNLOAD: usize = 1;
 const TIMER_SPINNER: usize = 2; // анимация индикатора загрузки (140 мс)
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -150,6 +157,8 @@ const ID_SET_MINUTES: u16 = 419;
 const ID_SET_ASKDL: u16 = 420;
 const ID_SET_EXT: u16 = 422;
 const ID_SET_FOLDER: u16 = 424;
+const ID_SET_UI_LARGE: u16 = 426; // крупный интерфейс
+const ID_SET_RESTORE: u16 = 428; // восстанавливать вкладки при запуске
 // v1.2: User-Agent, DevTools, куков, расширения (свободные нечётные 407..415).
 const ID_SET_UA: u16 = 407;
 const ID_SET_DEVTOOLS: u16 = 409;
@@ -220,12 +229,36 @@ fn null_hwnd() -> HWND {
     HWND(std::ptr::null_mut())
 }
 
+/// Шрифт интерфейса: системный, либо увеличенный при включённом
+/// «Крупном интерфейсе» (настройка применяется после перезапуска).
+fn ui_font() -> HGDIOBJ {
+    static F: OnceLock<HGDIOBJ> = OnceLock::new();
+    *F.get_or_init(|| unsafe {
+        let large = settings::global().read().map(|s| s.ui_large).unwrap_or(false);
+        if !large {
+            return GetStockObject(DEFAULT_GUI_FONT);
+        }
+        let mut lf = LOGFONTW::default();
+        lf.lfHeight = -16; // ~12.75 pt вместо системных -11 (~8.25 pt)
+        lf.lfWeight = 400; // FW_NORMAL
+        lf.lfCharSet = 1; // DEFAULT_CHARSET
+        lf.lfQuality = 4; // CLEARTYPE_QUALITY
+        let face: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
+        let n = face.len().min(lf.lfFaceName.len());
+        lf.lfFaceName[..n].copy_from_slice(&face[..n]);
+        match CreateFontIndirectW(&lf) {
+            Ok(f) => HGDIOBJ(f.0),
+            Err(_) => GetStockObject(DEFAULT_GUI_FONT),
+        }
+    })
+}
+
 fn set_font(h: HWND) {
     if h.0.is_null() {
         return;
     }
     unsafe {
-        let f = GetStockObject(DEFAULT_GUI_FONT);
+        let f = ui_font();
         let _ = SendMessageW(
             h,
             WM_SETFONT,
@@ -397,6 +430,13 @@ fn msgbox(owner: HWND, text: &str) {
             w!("Стриж"),
             MB_OK | MB_ICONWARNING,
         );
+    }
+}
+
+/// Запуск второй копии Стрижа (новое окно / инкогнито).
+fn spawn_self(args: &[&str]) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).args(args).spawn();
     }
 }
 
@@ -692,6 +732,13 @@ fn build_accel(s: &Settings) -> Option<HACCEL> {
         (CMD_PREV_TAB, "Ctrl+Shift+Tab"),
         (CMD_DEVTOOLS, "F12"),
     ];
+    let mut specs = specs;
+    for (i, key) in ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6", "Ctrl+7", "Ctrl+8"]
+        .iter()
+        .enumerate()
+    {
+        specs.push((CMD_TAB_1 + i as u16, key));
+    }
     hotkeys::build_accel_table(&specs)
 }
 
@@ -700,6 +747,13 @@ fn build_menu() -> windows::core::Result<HMENU> {
         let bar = CreateMenu()?;
         let file = CreateMenu()?;
         AppendMenuW(file, MF_STRING, CMD_NEW_TAB as usize, w!("Новая вкладка\tCtrl+T"))?;
+        AppendMenuW(file, MF_STRING, CMD_NEW_WINDOW as usize, w!("Новое окно\tCtrl+N"))?;
+        AppendMenuW(
+            file,
+            MF_STRING,
+            CMD_INCOGNITO as usize,
+            w!("Новое окно в режиме инкогнито\tCtrl+Shift+N"),
+        )?;
         AppendMenuW(
             file,
             MF_STRING,
@@ -1185,6 +1239,9 @@ impl App {
             }
             CMD_NEXT_TAB => self.cycle_tab(1),
             CMD_PREV_TAB => self.cycle_tab(-1),
+            CMD_TAB_1..=CMD_TAB_8 => self.goto_tab_nth((id - CMD_TAB_1) as usize),
+            CMD_NEW_WINDOW => spawn_self(&[]),
+            CMD_INCOGNITO => spawn_self(&["--incognito"]),
             CMD_MEMORY => self.show_memory(),
             CMD_TOGGLE_DARK => self.toggle_site_dark(),
             CMD_TOGGLE_ADBLOCK => self.toggle_site_adblock(),
@@ -1361,6 +1418,14 @@ impl App {
         let next = ((idx + delta).rem_euclid(n as i32)) as usize;
         let id = self.browser.tabs[next].id;
         self.switch_to(id);
+    }
+
+    /// Прямой переход к вкладке по номеру (Ctrl+1…Ctrl+8).
+    fn goto_tab_nth(&mut self, n: usize) {
+        if let Some(t) = self.browser.tabs.get(n) {
+            let id = t.id;
+            self.switch_to(id);
+        }
     }
 
     fn add_bookmark(&mut self) {
@@ -1546,6 +1611,19 @@ impl App {
         }
     }
 
+    /// Сохраняет открытые вкладки для восстановления при следующем запуске.
+    fn save_open_tabs(&self) {
+        let urls: Vec<String> = self
+            .browser
+            .tabs
+            .iter()
+            .map(|t| t.source.clone())
+            .filter(|u| u.starts_with("http"))
+            .collect();
+        let json = serde_json::to_string(&urls).unwrap_or_else(|_| "[]".into());
+        let _ = self.store.borrow().meta_set("open_tabs", &json);
+    }
+
     fn show_about(&mut self) {
         let ver = self.browser.browser_version();
         let m = mem::measure_tree();
@@ -1644,7 +1722,7 @@ impl App {
                     Some(x) => x,
                     None => return,
                 };
-                if ok && source.starts_with("http") {
+                if ok && source.starts_with("http") && !INCOGNITO.load(std::sync::atomic::Ordering::Relaxed) {
                     if self.last_history.get(&id) != Some(&source) {
                         let _ = self.store.borrow().add_history(&source, &title);
                         self.last_history.insert(id, source.clone());
@@ -1885,6 +1963,7 @@ unsafe extern "system" fn main_wnd_proc(
             if p != 0 {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let app = Box::from_raw(p as *mut App);
+                app.save_open_tabs();
                 for t in &app.browser.tabs {
                     let _ = t.controller.Close();
                 }
@@ -2182,6 +2261,7 @@ impl SettingsState {
         lbl(344, 222, 60, "минут");
         mk_check(ID_SET_ASKDL, 244, "Спрашивать перед каждой загрузкой", self);
         mk_check(ID_SET_EXT, 266, "Подтверждать внешние протоколы", self);
+        mk_check(ID_SET_RESTORE, 288, "Восстанавливать вкладки при запуске", self);
 
         // Правая колонка v1.2: User-Agent, DevTools, куки, расширения.
         lbl(448, 156, 336, "User-Agent (пусто — стандартный)");
@@ -2230,6 +2310,7 @@ impl SettingsState {
             25,
             true,
         );
+        mk_right(ID_SET_UI_LARGE, 290, "Крупный интерфейс (после перезапуска)", self);
 
         lbl(16, 294, 220, "Папка загрузок:");
         self.folder = ctrl(
@@ -2515,6 +2596,8 @@ impl SettingsState {
                 ID_SET_EXT => s.confirm_external_protocols,
                 ID_SET_DEVTOOLS => s.devtools_enabled,
                 ID_SET_EXTON => s.load_extensions,
+                ID_SET_UI_LARGE => s.ui_large,
+                ID_SET_RESTORE => s.restore_tabs,
                 430 => s.toolbar.back,
                 431 => s.toolbar.forward,
                 432 => s.toolbar.reload,
@@ -2605,6 +2688,8 @@ impl SettingsState {
                 ID_SET_EXT => s.confirm_external_protocols = on,
                 ID_SET_DEVTOOLS => s.devtools_enabled = on,
                 ID_SET_EXTON => s.load_extensions = on,
+                ID_SET_UI_LARGE => s.ui_large = on,
+                ID_SET_RESTORE => s.restore_tabs = on,
                 430 => s.toolbar.back = on,
                 431 => s.toolbar.forward = on,
                 432 => s.toolbar.reload = on,
@@ -4040,11 +4125,12 @@ fn show_passwords_dialog(owner: HWND, store: Rc<RefCell<PasswordStore>>) {
 // Точка входа
 // ---------------------------------------------------------------------------
 
-pub fn run() -> Result<(), String> {
+pub fn run(incognito: bool) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok();
     }
+    INCOGNITO.store(incognito, std::sync::atomic::Ordering::Relaxed);
 
     let data_dir = store::default_data_dir();
     let db_path = data_dir.join("strizh.db");
@@ -4053,6 +4139,21 @@ pub fn run() -> Result<(), String> {
     *settings::global()
         .write()
         .unwrap_or_else(|e| e.into_inner()) = settings0.clone();
+
+    // Режим инкогнито: временный профиль WebView2 в %TEMP%, при выходе удаляется.
+    let incognito_dir = if incognito {
+        let tmp = std::env::temp_dir();
+        if let Ok(rd) = std::fs::read_dir(&tmp) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with("StrizhIncognito-") {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        tmp.join(format!("StrizhIncognito-{}", std::process::id()))
+    } else {
+        PathBuf::new()
+    };
 
     // Первый запуск: официальный HTTPS-список EasyList (можно удалить
     // или заменить в настройках — больше список никогда не добавляется сам).
@@ -4087,17 +4188,37 @@ pub fn run() -> Result<(), String> {
         return Err("не установлен WebView2 Runtime".into());
     }
 
+    // Вкладки прошлой сессии (настройка «Восстанавливать вкладки при запуске»).
+    let restore_urls: Vec<String> = if settings0.restore_tabs {
+        store_obj
+            .meta_get("open_tabs")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|u| u.starts_with("http"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let hinstance = unsafe {
         let h = GetModuleHandleW(None::<&PCWSTR>).map_err(|e| format!("GetModuleHandleW: {e}"))?;
         HINSTANCE(h.0)
     };
 
     register_class(w!("StrizhMain"), Some(main_wnd_proc));
+    let window_title = if incognito {
+        HSTRING::from("Стриж — инкогнито")
+    } else {
+        HSTRING::from("Стриж")
+    };
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
             w!("StrizhMain"),
-            w!("Стриж"),
+            &window_title,
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -4242,7 +4363,12 @@ pub fn run() -> Result<(), String> {
     }
 
     // Окружение WebView2 и приложение.
-    let env = Browser::create_environment(&data_dir.join("EBWebView"), &settings0)?;
+    let eb_path = if incognito {
+        incognito_dir.clone()
+    } else {
+        data_dir.join("EBWebView")
+    };
+    let env = Browser::create_environment(&eb_path, &settings0)?;
     let queue: Rc<RefCell<Vec<TabEvent>>> = Rc::new(RefCell::new(Vec::new()));
     let sink = Rc::new(PostSink {
         hwnd,
@@ -4304,10 +4430,26 @@ pub fn run() -> Result<(), String> {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
     }
     let app = unsafe { &mut *ptr };
-    if let Err(e) = app.browser.create_tab(Some(&settings0.home_page)) {
-        app.status_hint = Some(e);
+    if restore_urls.is_empty() {
+        if let Err(e) = app.browser.create_tab(Some(&settings0.home_page)) {
+            app.status_hint = Some(e);
+        }
+        app.zoom.insert(app.browser.active, 1.0);
+    } else {
+        let first = restore_urls[0].clone();
+        for u in &restore_urls {
+            if let Err(e) = app.browser.create_tab(Some(u)) {
+                app.status_hint = Some(e);
+            }
+            app.zoom.insert(app.browser.active, 1.0);
+        }
+        // Активна первая восстановленная вкладка.
+        if let Some(t) = app.browser.tabs.iter().find(|t| t.source == first) {
+            let id = t.id;
+            app.switch_to(id);
+        }
+        app.status_hint = Some(format!("Восстановлено вкладок: {}", restore_urls.len()));
     }
-    app.zoom.insert(app.browser.active, 1.0);
     app.refresh_tab_views();
 
     // Фоновое обновление списков фильтров: отдельный поток, отдельное
@@ -4350,6 +4492,10 @@ pub fn run() -> Result<(), String> {
             let _ = DispatchMessageW(&msg);
         }
     }
+    // Инкогнито: временный профиль удаляется после закрытия окна.
+    if incognito {
+        let _ = std::fs::remove_dir_all(&incognito_dir);
+    }
     Ok(())
 }
 
@@ -4377,5 +4523,8 @@ mod tests {
     const _: () = {
         assert!(CMD_ZOOM_LABEL < IDC_ADDR);
         assert!(ID_SET_CANCEL < ID_BM_LIST);
+        assert!(CMD_TAB_1 <= CMD_TAB_8);
+        assert!(CMD_INCOGNITO < CMD_ZOOM_LABEL);
+        assert!(ID_SET_RESTORE < ID_SET_TB_BASE);
     };
 }

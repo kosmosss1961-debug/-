@@ -146,6 +146,13 @@ mod tests {
     }
 
     #[test]
+    fn parses_digit_hotkeys() {
+        assert_eq!(parse("Ctrl+1").unwrap().vk, '1' as u16);
+        assert_eq!(parse("Ctrl+8").unwrap().vk, '8' as u16);
+        assert_eq!(parse("Ctrl+Shift+N").unwrap().vk, 'N' as u16);
+    }
+
+    #[test]
     fn rejects_garbage() {
         assert!(parse("").is_none());
         assert!(parse("Ctrl+").is_none());

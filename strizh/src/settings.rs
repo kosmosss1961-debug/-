@@ -118,6 +118,10 @@ pub struct Settings {
     pub devtools_enabled: bool,
     /// Загружать расширения Chromium из `%LOCALAPPDATA%\Strizh\Extensions`.
     pub load_extensions: bool,
+    /// Крупный интерфейс (шрифт главного окна и диалогов; после перезапуска).
+    pub ui_large: bool,
+    /// Восстанавывать открытые вкладки при следующем запуске.
+    pub restore_tabs: bool,
 }
 
 impl Default for Settings {
@@ -146,6 +150,8 @@ impl Default for Settings {
             user_agent: String::new(),
             devtools_enabled: true,
             load_extensions: true,
+            ui_large: false,
+            restore_tabs: false,
         }
     }
 }
@@ -227,6 +233,8 @@ mod tests {
         assert_eq!(s.user_agent, "");
         assert!(s.devtools_enabled);
         assert!(s.load_extensions);
+        assert!(!s.ui_large);
+        assert!(!s.restore_tabs);
         // Новые поля переживают полный цикл сериализации.
         let round = Settings::from_json(&s.to_json().unwrap()).unwrap();
         assert_eq!(round, s);
