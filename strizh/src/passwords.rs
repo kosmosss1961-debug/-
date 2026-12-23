@@ -992,10 +992,12 @@ mod tests {
         let mut algo = Vec::new();
         push_tlv(&mut algo, 0x06, OID_PBES2);
         push_tlv(&mut algo, 0x30, &algo_params);
-        // item — ровно один DER-узел: SEQUENCE { SEQ{OID,params}, OCTET enc }
-        let mut outer = algo;
-        push_tlv(&mut outer, 0x04, &enc);
-        push_tlv(&mut item, 0x30, &outer);
+        // item — ровно один DER-узел:
+        // SEQUENCE { SEQUENCE { OID pbes2, параметры }, OCTET enc }
+        let mut algo_seq = Vec::new();
+        push_tlv(&mut algo_seq, 0x30, &algo);
+        push_tlv(&mut algo_seq, 0x04, &enc);
+        push_tlv(&mut item, 0x30, &algo_seq);
 
         let out = pbes2_decrypt(&item, b"", &global_salt).expect("decrypt");
         assert_eq!(pkcs7_unpad(&out).as_deref(), Some(b"password-check" as &[u8]));
@@ -1048,6 +1050,7 @@ mod tests {
             .to_vec();
 
         let out = decrypt_moz_3des(global_salt, mp, entry_salt, &enc);
-        assert_eq!(pkcs7_unpad(&out).as_deref(), Some(plain as &[u8]));
+        // decrypt_moz_3des уже снимает PKCS7-паддинг
+        assert_eq!(out, plain);
     }
 }
