@@ -5,6 +5,7 @@ mod darkmode;
 mod filters;
 mod hotkeys;
 mod mem;
+mod passwords;
 mod settings;
 mod store;
 mod ui;

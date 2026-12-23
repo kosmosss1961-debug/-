@@ -16,14 +16,28 @@ serde_json = "1"
 url = "2"
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
 webview2-com = "=0.39.1"
+# Крипта паролей (RustCrypto) — импорт из браузеров и контейнер.
+aes = "0.8"
+aes-gcm = "0.10"
+base64 = "0.23"
+cbc = "0.1"
+des = "0.8"
+hmac = "0.12"
+pbkdf2 = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",

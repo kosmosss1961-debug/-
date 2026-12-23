@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -49,6 +49,7 @@ use crate::darkmode;
 use crate::filters;
 use crate::hotkeys;
 use crate::mem;
+use crate::passwords::{ImportSource, PasswordStore};
 use crate::settings::{self, DarkMode, Settings, ThemeMode};
 use crate::store::{self, Bookmark, DownloadEntry, FilterList, HistoryEntry, Store};
 use crate::url_util::{self, NavigationTarget};
@@ -87,6 +88,7 @@ const CMD_CYCLE_ENGINE: u16 = 27; // смена поисковика (Ctrl+Shift
 const CMD_DEVTOOLS: u16 = 29; // DevTools активной вкладки (F12)
 const CMD_COOKIES: u16 = 30; // менеджер куков
 const CMD_EXTFOLDER: u16 = 31; // папка расширений в Проводнике
+const CMD_PASSWORDS: u16 = 32; // менеджер паролей
 const CMD_ZOOM_LABEL: u16 = 199; // надпись масштаба (никогда не диспетчеризуется)
 
 // Идентификаторы элементов главного окна (>= 200)
@@ -99,6 +101,9 @@ const IDC_VIEWPORT: u16 = 212;
 // Сообщения
 const WM_EVENTS: u32 = WM_APP; // очередь событий WebView2
 const WM_FILTERS_UPDATED: u32 = WM_APP + 1; // фоновое обновление списков завершено
+const WM_FILL_PASSWORD: u32 = WM_APP + 2; // «Заполнить на странице» из диалога паролей
+/// Очередь заливки пароля в активную вкладку (из модального диалога).
+static PENDING_FILL: Mutex<Option<(String, String)>> = Mutex::new(None);
 const TIMER_UNLOAD: usize = 1;
 const TIMER_SPINNER: usize = 2; // анимация индикатора загрузки (140 мс)
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -183,6 +188,14 @@ const ID_CK_LIST: u16 = 531;
 const ID_CK_DEL: u16 = 532;
 const ID_CK_DELALL: u16 = 533;
 const ID_CK_CLOSE: u16 = 534;
+const ID_PM_LIST: u16 = 541;
+const ID_PM_IMPCH: u16 = 542;
+const ID_PM_IMPYA: u16 = 543;
+const ID_PM_IMPFX: u16 = 544;
+const ID_PM_COPY: u16 = 545;
+const ID_PM_FILL: u16 = 546;
+const ID_PM_DEL: u16 = 547;
+const ID_PM_CLOSE: u16 = 548;
 
 const ACCENT_PALETTE: [&str; 6] = [
     "#2f6fed",
@@ -638,6 +651,8 @@ struct App {
     data_path: PathBuf,
     /// Кадр анимации загрузки в статус-баре.
     spinner_frame: usize,
+    /// Зашифрованный контейнер паролей (общий с диалогом «Пароли…»).
+    passwords: Rc<RefCell<PasswordStore>>,
 }
 
 unsafe fn app_mut(hwnd: HWND) -> Option<&'static mut App> {
@@ -748,6 +763,12 @@ fn build_menu() -> windows::core::Result<HMENU> {
         let service = CreateMenu()?;
         AppendMenuW(service, MF_STRING, CMD_SETTINGS as usize, w!("Настройки…"))?;
         AppendMenuW(service, MF_STRING, CMD_COOKIES as usize, w!("Куков…"))?;
+        AppendMenuW(
+            service,
+            MF_STRING,
+            CMD_PASSWORDS as usize,
+            w!("Пароли…"),
+        )?;
         AppendMenuW(
             service,
             MF_STRING,
@@ -1174,6 +1195,7 @@ impl App {
             }
             CMD_COOKIES => show_cookies_dialog(self.hwnd, &self.browser),
             CMD_EXTFOLDER => open_extensions_folder(self.hwnd),
+            CMD_PASSWORDS => show_passwords_dialog(self.hwnd, self.passwords.clone()),
             _ => {}
         }
     }
@@ -1762,6 +1784,24 @@ unsafe extern "system" fn main_wnd_proc(
             for e in events {
                 if let Some(app) = app_mut(hwnd) {
                     app.on_event(e);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_FILL_PASSWORD => {
+            let pair = PENDING_FILL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some((user, pass)) = pair {
+                if let Some(app) = app_mut(hwnd) {
+                    let active = app.browser.active_tab().map(|t| t.id);
+                    if let Some(id) = active {
+                        match app.browser.fill_password(id, &user, &pass) {
+                            Ok(()) => app.status_hint = Some("Пароль вставлен в форму".into()),
+                            Err(e) => app.status_hint = Some(format!("Вставка: {e}")),
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -3620,6 +3660,35 @@ fn open_extensions_folder(owner: HWND) {
     }
 }
 
+/// Скопировать текст в буфер обмена (Unicode).
+fn copy_text_to_clipboard(text: &str) {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        let bytes = wide.len() * 2;
+        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+            let _ = CloseClipboard();
+            return;
+        };
+        let ptr = GlobalLock(h) as *mut u16;
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(h);
+        }
+        let _ = SetClipboardData(CF_UNICODETEXT, Some(windows::Win32::Foundation::HANDLE(h.0)));
+        let _ = CloseClipboard();
+    }
+}
+
 /// Сервис → Куков…: все куки профиля, удаление одной/всех.
 fn show_cookies_dialog(owner: HWND, browser: &Browser) {
     let (mgr, cookies) = match browser.fetch_cookies() {
@@ -3638,6 +3707,287 @@ fn show_cookies_dialog(owner: HWND, browser: &Browser) {
         w!("Куков — Стриж"),
         640,
         460,
+        ptr as *mut c_void,
+    ) else {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+        return;
+    };
+    run_modal(owner, dlg);
+}
+
+// ---------------------------------------------------------------------------
+// Менеджер паролей (v1.3): отдельный контейнер + импорт из браузеров
+// ---------------------------------------------------------------------------
+
+struct PasswordsState {
+    store: Rc<RefCell<PasswordStore>>,
+    list: HWND,
+}
+
+impl PasswordsState {
+    fn refresh(&self) {
+        lb_reset(self.list);
+        for e in &self.store.borrow().entries {
+            lb_add(
+                self.list,
+                &format!("{} — {}", e.origin, e.username),
+            );
+        }
+    }
+
+    fn import(&mut self, hwnd: HWND, src: ImportSource) {
+        let name = match src {
+            ImportSource::Chrome => "Chrome",
+            ImportSource::Yandex => "Yandex Browser",
+            ImportSource::Firefox => "Firefox",
+        };
+        let result = self.store.borrow_mut().import(src);
+        match result {
+            Ok((added, updated)) => {
+                self.refresh();
+                msgbox(
+                    hwnd,
+                    &format!(
+                        "{name}: импортировано новых — {added}, обновлено — {updated}."
+                    ),
+                );
+            }
+            Err(e) => msgbox(hwnd, &format!("{name}: импорт не удался.\n\n{e}")),
+        }
+    }
+}
+
+unsafe extern "system" fn passwords_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            let state = cs.lpCreateParams as *mut PasswordsState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            let r = client_rect(hwnd);
+            (*state).list = ctrl(
+                hwnd,
+                w!("LISTBOX"),
+                ID_PM_LIST,
+                "",
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | WS_HSCROLL
+                    | WS_BORDER
+                    | WINDOW_STYLE(LBS_NOTIFY as u32)
+                    | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
+                Default::default(),
+                12,
+                12,
+                r.right - 24,
+                r.bottom - 78,
+                true,
+            );
+            // Строка импорта.
+            let by1 = r.bottom - 70;
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_PM_IMPCH,
+                "Импорт: Chrome",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                12,
+                by1,
+                150,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_PM_IMPYA,
+                "Импорт: Yandex",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                170,
+                by1,
+                150,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_PM_IMPFX,
+                "Импорт: Firefox",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                328,
+                by1,
+                150,
+                26,
+                true,
+            );
+            // Строка действий.
+            let by2 = r.bottom - 38;
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_PM_COPY,
+                "Копировать пароль",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                12,
+                by2,
+                170,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_PM_FILL,
+                "Заполнить на странице",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                190,
+                by2,
+                180,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_PM_DEL,
+                "Удалить",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                378,
+                by2,
+                110,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_PM_CLOSE,
+                "Закрыть",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                r.right - 122,
+                by2,
+                110,
+                26,
+                true,
+            );
+            (*state).refresh();
+            apply_dark_to_dialog(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p == 0 {
+                return LRESULT(0);
+            }
+            let st = &mut *(p as *mut PasswordsState);
+            match id {
+                ID_PM_IMPCH => st.import(hwnd, ImportSource::Chrome),
+                ID_PM_IMPYA => st.import(hwnd, ImportSource::Yandex),
+                ID_PM_IMPFX => st.import(hwnd, ImportSource::Firefox),
+                ID_PM_COPY => {
+                    if let Some(i) = lb_sel(st.list) {
+                        let entry = st.store.borrow().entries.get(i).cloned();
+                        match entry {
+                            Some(e) => {
+                                copy_text_to_clipboard(&e.password);
+                                msgbox(hwnd, "Пароль скопирован в буфер обмена.");
+                            }
+                            None => msgbox(hwnd, "Запись не найдена."),
+                        }
+                    } else {
+                        msgbox(hwnd, "Выберите запись.");
+                    }
+                }
+                ID_PM_FILL => {
+                    if let Some(i) = lb_sel(st.list) {
+                        let pair = st
+                            .store
+                            .borrow()
+                            .entries
+                            .get(i)
+                            .map(|e| (e.username.clone(), e.password.clone()));
+                        match pair {
+                            Some((user, pass)) => {
+                                *PENDING_FILL
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) =
+                                    Some((user, pass));
+                                if let Some(main) = main_hwnd() {
+                                    let _ = PostMessageW(
+                                        Some(main),
+                                        WM_FILL_PASSWORD,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                            None => msgbox(hwnd, "Запись не найдена."),
+                        }
+                    } else {
+                        msgbox(hwnd, "Выберите запись.");
+                    }
+                }
+                ID_PM_DEL => {
+                    if let Some(i) = lb_sel(st.list) {
+                        st.store.borrow_mut().remove(i);
+                        if let Err(e) = st.store.borrow().save() {
+                            msgbox(hwnd, &format!("Сохранение: {e}"));
+                        }
+                        SendMessageW(st.list, LB_DELETESTRING, Some(WPARAM(i)), None);
+                    } else {
+                        msgbox(hwnd, "Выберите запись.");
+                    }
+                }
+                ID_PM_CLOSE => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(p as *mut PasswordsState));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Сервис → Пароли…: список зашифрованного контейнера, импорт, копирование,
+/// вставка в форму на странице.
+fn show_passwords_dialog(owner: HWND, store: Rc<RefCell<PasswordStore>>) {
+    register_class(w!("StrizhPasswords"), Some(passwords_wnd_proc));
+    let state = Box::new(PasswordsState { store, list: null_hwnd() });
+    let ptr = Box::into_raw(state);
+    let Some(dlg) = create_dialog(
+        owner,
+        w!("StrizhPasswords"),
+        w!("Пароли — Стриж"),
+        680,
+        480,
         ptr as *mut c_void,
     ) else {
         unsafe {
@@ -3894,6 +4244,7 @@ pub fn run() -> Result<(), String> {
         accent_brush: unsafe { CreateSolidBrush(accent) },
         data_path: db_path.clone(),
         spinner_frame: 0,
+        passwords: Rc::new(RefCell::new(PasswordStore::open_default())),
     });
 
     app.browser.set_adblock_enabled(app.settings.adblock_enabled);

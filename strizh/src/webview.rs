@@ -1114,6 +1114,40 @@ impl Browser {
     }
 
     /// Выполнить JS во вкладке.
+    /// Вставить имя/пароль в форму на странице (JS: поля ввода + события).
+    pub fn fill_password(&self, id: TabId, user: &str, pass: &str) -> Result<(), String> {
+        let u = serde_json::to_string(user).map_err(|e| e.to_string())?;
+        let p = serde_json::to_string(pass).map_err(|e| e.to_string())?;
+        let script = format!(
+            r#"(function(u, p) {{
+  try {{
+    var pe = document.querySelector('input[type="password"]:not([disabled]):not([readonly])');
+    if (!pe) return 'no-password-field';
+    var ue = null;
+    var f = pe.form;
+    if (f) {{
+      ue = f.querySelector('input[type="email"],input[type="text"],input[name*="user" i],input[name*="login" i],input:not([type])');
+    }}
+    if (!ue) {{
+      var all = document.querySelectorAll('input[type="text"],input[type="email"]');
+      for (var i = 0; i < all.length; i++) {{
+        if (all[i] !== pe && all[i].offsetParent !== null && all[i].value === '') {{ ue = all[i]; break; }}
+      }}
+    }}
+    function st(el, v) {{
+      el.value = v;
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }}
+    if (ue && ue !== pe) st(ue, u);
+    st(pe, p);
+    return 'ok';
+  }} catch (e) {{ return 'error: ' + e; }}
+}})({u}, {p})"#
+        );
+        self.execute_script(id, &script)
+    }
+
     pub fn execute_script(&self, id: TabId, script: &str) -> Result<(), String> {
         let tab = self.tab(id)?;
         unsafe {
