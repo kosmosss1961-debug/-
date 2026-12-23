@@ -156,35 +156,39 @@ fn wstr(s: &str) -> Vec<u16> {
 }
 
 fn crack(url: &str) -> Result<(String, u16, String, bool), String> {
-    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = wstr(url);
     unsafe {
-        // Первый вызов без буферов — узнаём длины компонентов.
+        // Один вызов с готовыми буферами: WinHttpCrackUrl не сообщает
+        // длины компонентов при нулевых буферах.
+        let mut host_buf = vec![0u16; 2048];
+        let mut path_buf = vec![0u16; 4096];
         let mut comp = URL_COMPONENTS {
             dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
+            lpszHostName: windows::core::PWSTR(host_buf.as_mut_ptr()),
+            dwHostNameLength: (host_buf.len() - 1) as u32,
+            lpszUrlPath: windows::core::PWSTR(path_buf.as_mut_ptr()),
+            dwUrlPathLength: (path_buf.len() - 1) as u32,
             ..Default::default()
         };
-        let _ = WinHttpCrackUrl(&wide[..wide.len() - 1], 0, &mut comp);
-        let host_len = comp.dwHostNameLength;
-        let path_len = comp.dwUrlPathLength;
-        if host_len == 0 {
-            return Err("не удалось разобрать URL".into());
-        }
-        let mut host_buf = vec![0u16; host_len as usize + 1];
-        let mut path_buf = vec![0u16; path_len as usize + 1];
-        comp.lpszHostName = windows::core::PWSTR(host_buf.as_mut_ptr());
-        comp.dwHostNameLength = host_len;
-        comp.lpszUrlPath = windows::core::PWSTR(path_buf.as_mut_ptr());
-        comp.dwUrlPathLength = path_len;
         WinHttpCrackUrl(&wide[..wide.len() - 1], 0, &mut comp)
             .map_err(|e| format!("WinHttpCrackUrl: {e}"))?;
-        let host = String::from_utf16_lossy(&host_buf[..host_len as usize]);
-        let path = if path_len > 0 {
-            String::from_utf16_lossy(&path_buf[..path_len as usize])
+        let host_len = comp.dwHostNameLength as usize;
+        let path_len = comp.dwUrlPathLength as usize;
+        if host_len == 0 || host_len >= host_buf.len() {
+            return Err("не удалось разобрать URL".into());
+        }
+        let host = String::from_utf16_lossy(&host_buf[..host_len]);
+        let path = if path_len > 0 && path_len < path_buf.len() {
+            String::from_utf16_lossy(&path_buf[..path_len])
         } else {
             "/".into()
         };
         let secure = comp.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
-        Ok((host, comp.nPort, path, secure))
+        let mut port = comp.nPort;
+        if port == 0 {
+            port = if secure { 443 } else { 80 };
+        }
+        Ok((host, port, path, secure))
     }
 }
 

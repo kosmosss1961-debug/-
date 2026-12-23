@@ -96,6 +96,7 @@ impl Default for Hotkeys {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Settings {
     pub version: u32,
     pub home_page: String,
