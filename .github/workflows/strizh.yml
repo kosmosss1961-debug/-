@@ -59,6 +59,13 @@ jobs:
           if ($alive) { taskkill /PID $p.Id /T /F 2>&1 | Out-File -Append -Encoding utf8 $out }
           if (-not $alive) { "процесс завершился раньше 15 секунд"; exit 1 }
 
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: strizh-windows-x64
+          path: strizh/target/release/strizh.exe
+          if-no-files-found: error
+
       - name: Publish logs
         if: always()
         shell: bash
