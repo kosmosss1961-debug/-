@@ -240,11 +240,13 @@ fn ui_font() -> HGDIOBJ {
         if !large {
             return GetStockObject(DEFAULT_GUI_FONT).0 as isize;
         }
-        let mut lf = LOGFONTW::default();
-        lf.lfHeight = -16; // ~12.75 pt вместо системных -11 (~8.25 pt)
-        lf.lfWeight = 400; // FW_NORMAL
-        lf.lfCharSet = FONT_CHARSET(1); // DEFAULT_CHARSET
-        lf.lfQuality = FONT_QUALITY(4); // CLEARTYPE_QUALITY
+        let mut lf = LOGFONTW {
+            lfHeight: -16, // ~12.75 pt вместо системных -11 (~8.25 pt)
+            lfWeight: 400, // FW_NORMAL
+            lfCharSet: FONT_CHARSET(1), // DEFAULT_CHARSET
+            lfQuality: FONT_QUALITY(4), // CLEARTYPE_QUALITY
+            ..Default::default()
+        };
         let face: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
         let n = face.len().min(lf.lfFaceName.len());
         lf.lfFaceName[..n].copy_from_slice(&face[..n]);
@@ -1727,13 +1729,13 @@ impl App {
                     Some(x) => x,
                     None => return,
                 };
+                #[allow(clippy::collapsible_if)]
                 if ok && source.starts_with("http") && !INCOGNITO.load(std::sync::atomic::Ordering::Relaxed) {
                     if self.last_history.get(&id) != Some(&source) {
                         let _ = self.store.borrow().add_history(&source, &title);
                         self.last_history.insert(id, source.clone());
                     }
                 }
-                #[allow(clippy::collapsible_if)]
                 if blocked > 0 {
                     if let Some(host) = url_util::host_of(&source) {
                         let _ = self.store.borrow().add_blocked(&host, blocked as i64);
