@@ -799,12 +799,6 @@ impl Der {
             _ => None,
         }
     }
-    fn first(&self) -> Option<&Der> {
-        self.as_seq().and_then(|v| v.first())
-    }
-    fn get(&self, i: usize) -> Option<&Der> {
-        self.as_seq().and_then(|v| v.get(i))
-    }
 }
 
 fn parse_der(data: &[u8]) -> Result<Der, String> {
@@ -938,7 +932,7 @@ mod tests {
         assert_eq!(pkcs7_unpad(b"12345678"), None);
 
         // SEQUENCE { OCTET STRING "ab", INTEGER 300 }
-        let der = hex_to_bytes("3009040261620202012c");
+        let der = hex_to_bytes("3008040261620202012c");
         let node = parse_der(&der).unwrap();
         let seq = node.as_seq().unwrap();
         assert_eq!(seq[0], Der::Octet(b"ab".to_vec()));
@@ -998,8 +992,10 @@ mod tests {
         let mut algo = Vec::new();
         push_tlv(&mut algo, 0x06, OID_PBES2);
         push_tlv(&mut algo, 0x30, &algo_params);
-        push_tlv(&mut item, 0x30, &algo);
-        push_tlv(&mut item, 0x04, &enc);
+        // item — ровно один DER-узел: SEQUENCE { SEQ{OID,params}, OCTET enc }
+        let mut outer = algo;
+        push_tlv(&mut outer, 0x04, &enc);
+        push_tlv(&mut item, 0x30, &outer);
 
         let out = pbes2_decrypt(&item, b"", &global_salt).expect("decrypt");
         assert_eq!(pkcs7_unpad(&out).as_deref(), Some(b"password-check" as &[u8]));
@@ -1042,8 +1038,9 @@ mod tests {
         let key: [u8; 24] = k[..24].try_into().unwrap();
         let iv: [u8; 8] = k[32..40].try_into().unwrap();
 
-        let plain = b"password-check\x02\x02"; //16 байт, pad=8
+        let plain = b"password-check\x02\x02"; //16 байт → PKCS7 pad 8 → буфер 24
         let mut buf = plain.to_vec();
+        buf.resize(plain.len() + 8, 0);
         use cbc::cipher::BlockEncryptMut;
         let enc = cbc::Encryptor::<des::TdesEde3>::new(key[..].into(), iv[..].into())
             .encrypt_padded_mut::<cbc::cipher::block_padding::Pkcs7>(&mut buf, plain.len())
