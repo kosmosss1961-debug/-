@@ -99,8 +99,10 @@ pub fn measure_tree() -> TreeMemory {
         let mut parent_of: std::collections::HashMap<u32, Vec<u32>> =
             std::collections::HashMap::new();
         let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
-        let mut entry = PROCESSENTRY32W::default();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
                 parent_of

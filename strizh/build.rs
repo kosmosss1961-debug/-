@@ -7,8 +7,8 @@ fn main() {
         .set("LegalCopyright", "© 2026 Strizh. Открытый исходный код (MIT).")
         .set("OriginalFilename", "strizh.exe")
         .set("InternalName", "strizh")
-        .set("FileVersion", "1.3.0.0")
-        .set("ProductVersion", "1.3.0.0")
+        .set("FileVersion", "1.4.0.0")
+        .set("ProductVersion", "1.4.0.0")
         .compile()
         .expect("не удалось встроить ресурсы Windows");
 }

@@ -70,10 +70,9 @@ pub fn update_list(store: &Store, id: i64, url: &str) -> UpdateOutcome {
 
 fn fetch(url: &str) -> Result<String, String> {
     let (host, port, path, secure) = crack(url)?;
-    let wide_url: Vec<u16> = url.encode_utf16().collect();
     unsafe {
         let session = WinHttpOpen(
-            PCWSTR(wstr("Strizh/1.0").as_ptr()),
+            PCWSTR(wstr(concat!("Strizh/", env!("CARGO_PKG_VERSION"))).as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),

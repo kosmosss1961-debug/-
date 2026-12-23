@@ -3,32 +3,22 @@ use std::collections::HashMap;
 
 pub const SETTINGS_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
     Light,
     Dark,
+    #[default]
     System,
 }
 
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::System
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum DarkMode {
     Off,
+    #[default]
     System,
     Always,
-}
-
-impl Default for DarkMode {
-    fn default() -> Self {
-        Self::System
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -213,8 +203,7 @@ mod tests {
 
     #[test]
     fn json_roundtrip_preserves_settings() {
-        let mut s = Settings::default();
-        s.home_page = "https://example.com".to_string();
+        let mut s = Settings { home_page: "https://example.com".to_string(), ..Settings::default() };
         s.site_zoom.insert("example.com".to_string(), 1.25);
         let json = s.to_json().unwrap();
         let back = Settings::from_json(&json).unwrap();
@@ -245,8 +234,7 @@ mod tests {
 
     #[test]
     fn empty_search_template_is_restored() {
-        let mut s = Settings::default();
-        s.search_template = " ".to_string();
+        let s = Settings { search_template: " ".to_string(), ..Settings::default() };
         assert_eq!(s.migrated().search_template, "https://duckduckgo.com/?q={q}");
     }
 }

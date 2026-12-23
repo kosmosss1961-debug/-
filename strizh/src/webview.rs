@@ -41,23 +41,17 @@ pub enum TabEvent {
     NavigationStarted(TabId),
     NavigationCompleted(TabId, bool),
     HistoryChanged(TabId),
-    NewWindowRequested(TabId, String),
+    NewWindowRequested(String),
     DownloadStarted { url: String, path: String },
     DownloadFinished { path: String, completed: bool },
-    ExternalScheme(TabId, String),
-    ProcessFailed(TabId, String),
+    ExternalScheme(String),
+    ProcessFailed(String),
     BlockedRequest(TabId),
 }
 
 /// Канал событий из обработчиков WebView2 в главное окно.
 pub trait AppEventSink {
     fn emit(&self, event: TabEvent);
-}
-
-/// Пустой sink для тестов.
-pub struct NullSink;
-impl AppEventSink for NullSink {
-    fn emit(&self, _event: TabEvent) {}
 }
 
 pub struct Tab {
@@ -134,10 +128,6 @@ impl Browser {
             sink,
             extensions_loaded: false,
         }
-    }
-
-    pub fn settings(&self) -> &Settings {
-        &self.settings
     }
 
     pub fn update_settings(&mut self, settings: Settings) {
@@ -550,7 +540,7 @@ impl Browser {
                                     s.emit(TabEvent::NavigationStarted(id));
                                 } else {
                                     args.SetCancel(true).ok();
-                                    s.emit(TabEvent::ExternalScheme(id, u));
+                                    s.emit(TabEvent::ExternalScheme(u));
                                 }
                             }
                         }
@@ -600,7 +590,7 @@ impl Browser {
                                 let u = string_from_pcwstr(&PCWSTR(p.0));
                                 CoTaskMemFree(Some(p.0 as *const _));
                                 args.SetHandled(true).ok();
-                                s.emit(TabEvent::NewWindowRequested(id, u));
+                                s.emit(TabEvent::NewWindowRequested(u));
                             } else {
                                 args.SetHandled(true).ok();
                             }
@@ -623,7 +613,7 @@ impl Browser {
                                 CoTaskMemFree(Some(p.0 as *const _));
                                 if confirm_external {
                                     args.SetCancel(true).ok();
-                                    s.emit(TabEvent::ExternalScheme(id, u));
+                                    s.emit(TabEvent::ExternalScheme(u));
                                 }
                             }
                         }
@@ -678,7 +668,7 @@ impl Browser {
                                 }
                                 _ => format!("Сбой процесса WebView2: {kind:?}"),
                             };
-                            s.emit(TabEvent::ProcessFailed(id, text));
+                            s.emit(TabEvent::ProcessFailed(text));
                         }
                         Ok(())
                     })),

@@ -12,7 +12,6 @@ pub struct Bookmark {
 
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
-    pub id: i64,
     pub url: String,
     pub title: String,
     pub visited_at: String,
@@ -20,7 +19,6 @@ pub struct HistoryEntry {
 
 #[derive(Debug, Clone)]
 pub struct DownloadEntry {
-    pub id: i64,
     pub url: String,
     pub path: String,
     pub status: String,
@@ -55,6 +53,7 @@ impl Store {
         Ok(store)
     }
 
+    #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, rusqlite::Error> {
         let conn = Connection::open_in_memory()?;
         let store = Self { conn };
@@ -138,13 +137,12 @@ impl Store {
     }
 
     pub fn list_history(&self, limit: i64) -> Result<Vec<HistoryEntry>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare("SELECT id,url,title,visited_at FROM history ORDER BY visited_at DESC, id DESC LIMIT ?1")?;
+        let mut stmt = self.conn.prepare("SELECT url,title,visited_at FROM history ORDER BY visited_at DESC, id DESC LIMIT ?1")?;
         let rows = stmt.query_map(params![limit], |row| {
             Ok(HistoryEntry {
-                id: row.get(0)?,
-                url: row.get(1)?,
-                title: row.get(2)?,
-                visited_at: row.get(3)?,
+                url: row.get(0)?,
+                title: row.get(1)?,
+                visited_at: row.get(2)?,
             })
         })?;
         rows.collect()
@@ -161,14 +159,13 @@ impl Store {
     }
 
     pub fn list_downloads(&self) -> Result<Vec<DownloadEntry>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare("SELECT id,url,path,status,started_at FROM downloads ORDER BY started_at DESC, id DESC LIMIT 200")?;
+        let mut stmt = self.conn.prepare("SELECT url,path,status,started_at FROM downloads ORDER BY started_at DESC, id DESC LIMIT 200")?;
         let rows = stmt.query_map([], |row| {
             Ok(DownloadEntry {
-                id: row.get(0)?,
-                url: row.get(1)?,
-                path: row.get(2)?,
-                status: row.get(3)?,
-                started_at: row.get(4)?,
+                url: row.get(0)?,
+                path: row.get(1)?,
+                status: row.get(2)?,
+                started_at: row.get(3)?,
             })
         })?;
         rows.collect()
@@ -187,11 +184,13 @@ impl Store {
         Ok(zoom.flatten())
     }
 
+    #[cfg(test)]
     pub fn site_adblock_enabled(&self, host: &str) -> Result<Option<bool>, rusqlite::Error> {
         let enabled: Option<Option<i64>> = self.conn.query_row("SELECT adblock_enabled FROM site_settings WHERE host=?1", params![host], |row| row.get(0)).optional()?;
         Ok(enabled.flatten().map(|v| v != 0))
     }
 
+    #[cfg(test)]
     pub fn site_dark_mode(&self, host: &str) -> Result<Option<String>, rusqlite::Error> {
         let mode: Option<Option<String>> = self.conn.query_row("SELECT dark_mode FROM site_settings WHERE host=?1", params![host], |row| row.get(0)).optional()?;
         Ok(mode.flatten())
@@ -259,11 +258,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn increment_blocked(&self, host: &str) -> Result<(), rusqlite::Error> {
-        self.conn.execute("INSERT INTO blocked_counts(host,count) VALUES(?1,1) ON CONFLICT(host) DO UPDATE SET count=count+1", params![host])?;
-        Ok(())
-    }
-
     /// Накопленный счётчик заблокированных запросов за переход (пакетная запись).
     pub fn add_blocked(&self, host: &str, n: i64) -> Result<(), rusqlite::Error> {
         if n <= 0 {
@@ -279,11 +273,6 @@ impl Store {
     pub fn clear_history(&self) -> Result<(), rusqlite::Error> {
         self.conn.execute("DELETE FROM history", [])?;
         Ok(())
-    }
-
-    pub fn blocked_count(&self, host: &str) -> Result<i64, rusqlite::Error> {
-        let count: Option<i64> = self.conn.query_row("SELECT count FROM blocked_counts WHERE host=?1", params![host], |row| row.get(0)).optional()?;
-        Ok(count.unwrap_or(0))
     }
 }
 
@@ -304,8 +293,7 @@ mod tests {
     #[test]
     fn settings_save_and_load() {
         let store = Store::open_in_memory().unwrap();
-        let mut s = Settings::default();
-        s.home_page = "https://example.com".to_string();
+        let s = Settings { home_page: "https://example.com".to_string(), ..Settings::default() };
         store.save_settings(&s).unwrap();
         let loaded = store.load_settings().unwrap();
         assert_eq!(loaded.home_page, "https://example.com");

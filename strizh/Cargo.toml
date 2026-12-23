@@ -1,6 +1,6 @@
 [package]
 name = "strizh"
-version = "1.0.0"
+version = "1.4.0"
 edition = "2021"
 rust-version = "1.82"
 description = "Лёгкий браузер для Windows 11 x64 на Rust и WebView2"

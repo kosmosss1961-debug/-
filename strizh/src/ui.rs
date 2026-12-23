@@ -236,6 +236,7 @@ fn set_font(h: HWND) {
 }
 
 /// Создаёт дочерний элемент управления и задаёт ему системный шрифт.
+#[allow(clippy::too_many_arguments)]
 fn ctrl(
     parent: HWND,
     class: PCWSTR,
@@ -400,7 +401,7 @@ fn msgbox(owner: HWND, text: &str) {
 }
 
 fn arrow_cursor() -> HCURSOR {
-    unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_else(|_| HCURSOR(std::ptr::null_mut())) }
+    unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or(HCURSOR(std::ptr::null_mut())) }
 }
 
 fn register_class(name: PCWSTR, proc: WNDPROC) {
@@ -502,17 +503,19 @@ fn pick_file(owner: HWND, save: bool, title: &str, filter: &str, initial: &str) 
     buf[..n].copy_from_slice(&init[..n]);
     let filter_w: Vec<u16> = filter.encode_utf16().collect();
     let title_w = HSTRING::from(title);
-    let mut ofn = OPENFILENAMEW::default();
-    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    ofn.hwndOwner = owner;
-    ofn.lpstrFilter = PCWSTR(filter_w.as_ptr());
-    ofn.lpstrTitle = PCWSTR(title_w.as_ptr());
-    ofn.lpstrFile = PWSTR(buf.as_mut_ptr());
-    ofn.nMaxFile = buf.len() as u32;
-    ofn.Flags = if save {
-        OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
-    } else {
-        OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter_w.as_ptr()),
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        Flags: if save {
+            OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+        } else {
+            OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+        },
+        ..Default::default()
     };
     let ok = unsafe {
         if save {
@@ -549,7 +552,7 @@ fn parse_accent(hex: &str) -> COLORREF {
             return COLORREF(r | (g << 8) | (b << 16));
         }
     }
-    COLORREF(0x00ED_6F_2F) // #2f6fed
+    COLORREF(0x00ED_6F2F) // #2f6fed
 }
 
 fn list_has_host(list: &[String], host: &str) -> bool {
@@ -1547,10 +1550,12 @@ impl App {
         let ver = self.browser.browser_version();
         let m = mem::measure_tree();
         let text = format!(
-            "Стриж 1.0.0\n\nТехнология рендеринга: Microsoft Edge WebView2 Evergreen ({ver})\n\nПамять дерева процессов WebView2: {} из {} процессов\n(всего дерево: {})\n\nКомпоненты:\n• adblock-rust 0.14.0 — MPL-2.0\n• Dark Reader 4.9.135 — MIT\n• rusqlite (SQLite) — MIT\n\nИнтерфейс: нативный Win32, Rust.",
+            "Стриж {}\n\nТехнология рендеринга: Microsoft Edge WebView2 Evergreen ({ver})\n\nПамять дерева процессов WebView2: {} из {} процессов\n(всего дерево: {})\n\nКомпоненты:\n• adblock-rust 0.14.0 — MPL-2.0\n• Dark Reader {} — MIT\n• rusqlite (SQLite) — MIT\n\nИнтерфейс: нативный Win32, Rust.",
+            env!("CARGO_PKG_VERSION"),
             mem::format_bytes(m.webview_bytes),
             m.webview_count,
-            mem::format_bytes(m.total_bytes)
+            mem::format_bytes(m.total_bytes),
+            crate::darkmode::DARKREADER_VERSION
         );
         unsafe {
             let _ = MessageBoxW(
@@ -1645,6 +1650,7 @@ impl App {
                         self.last_history.insert(id, source.clone());
                     }
                 }
+                #[allow(clippy::collapsible_if)]
                 if blocked > 0 {
                     if let Some(host) = url_util::host_of(&source) {
                         let _ = self.store.borrow().add_blocked(&host, blocked as i64);
@@ -1669,7 +1675,7 @@ impl App {
                     self.update_nav_buttons();
                 }
             }
-            TabEvent::NewWindowRequested(_, url) => {
+            TabEvent::NewWindowRequested(url) => {
                 if let Err(e) = self.browser.create_tab(Some(&url)) {
                     self.status_hint = Some(e);
                 }
@@ -1695,7 +1701,7 @@ impl App {
                 });
                 self.update_status();
             }
-            TabEvent::ExternalScheme(_, url) => unsafe {
+            TabEvent::ExternalScheme(url) => unsafe {
                 let res = MessageBoxW(
                     Some(self.hwnd),
                     &HSTRING::from(format!("Перейти во внешнее приложение?\n\n{url}")),
@@ -1713,7 +1719,7 @@ impl App {
                     );
                 }
             },
-            TabEvent::ProcessFailed(_, text) => unsafe {
+            TabEvent::ProcessFailed(text) => unsafe {
                 let _ = MessageBoxW(
                     Some(self.hwnd),
                     &HSTRING::from(text),
@@ -1809,9 +1815,13 @@ unsafe extern "system" fn main_wnd_proc(
         WM_FILTERS_UPDATED => {
             if let Some(app) = app_mut(hwnd) {
                 let n = wparam.0;
+                let bytes = lparam.0;
                 let _ = app.browser.adblocker.rebuild_from_store(&app.store.borrow());
                 app.status_hint = Some(if n > 0 {
-                    format!("Списки фильтров обновлены: {n}")
+                    format!(
+                        "Списки фильтров обновлены: {n} ({})",
+                        mem::format_bytes(bytes as u64)
+                    )
                 } else {
                     "Обновление списков завершено (без изменений или с ошибками)".into()
                 });
@@ -2433,10 +2443,15 @@ impl SettingsState {
         lb_reset(self.list_hwnd);
         for l in &lists {
             let line = format!(
-                "{} — {}{}",
+                "{} — {}{}{}",
                 l.name,
                 l.url,
-                if l.enabled { "  [вкл]" } else { "  [выкл]" }
+                if l.enabled { "  [вкл]" } else { "  [выкл]" },
+                if l.updated_at.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ·  обновлён: {}", l.updated_at)
+                }
             );
             lb_add(self.list_hwnd, &line);
         }
@@ -2746,14 +2761,33 @@ fn spawn_filter_update(path: PathBuf) {
             let (tx, rx) = std::sync::mpsc::channel();
             filters::update_all_enabled(s2, tx);
             let mut ok = 0usize;
+            let mut ok_bytes = 0usize;
+            let mut errors: Vec<String> = Vec::new();
             while let Ok(o) = rx.try_recv() {
                 if o.ok {
                     ok += 1;
+                    ok_bytes += o.bytes;
+                } else {
+                    errors.push(format!("{} — {}", o.url, o.message));
                 }
             }
+
             if let Some(h) = main_hwnd() {
                 unsafe {
-                    let _ = PostMessageW(Some(h), WM_FILTERS_UPDATED, WPARAM(ok), LPARAM(0));
+                    let _ = PostMessageW(Some(h), WM_FILTERS_UPDATED, WPARAM(ok), LPARAM(ok_bytes));
+                }
+            }
+            if !errors.is_empty() {
+                unsafe {
+                    let _ = MessageBoxW(
+                        None,
+                        &HSTRING::from(format!(
+                            "Не обновились:\n\n{}",
+                            errors.join("\n")
+                        )),
+                        w!("Обновление фильтров"),
+                        MB_OK | MB_ICONWARNING,
+                    );
                 }
             }
         }
@@ -3301,7 +3335,11 @@ impl DownloadsState {
         self.entries = store.borrow().list_downloads().unwrap_or_default();
         lb_reset(self.list);
         for d in &self.entries {
-            let line = format!("[{}] {}  —  {}", d.status, d.started_at, d.path);
+            let line = if d.url.is_empty() {
+                format!("[{}] {}  —  {}", d.status, d.started_at, d.path)
+            } else {
+                format!("[{}] {}  —  {}  ← {}", d.status, d.started_at, d.path, d.url)
+            };
             lb_add(self.list, &line);
         }
     }
@@ -4321,9 +4359,9 @@ mod tests {
 
     #[test]
     fn accent_parses_hex() {
-        assert_eq!(parse_accent("#2f6fed"), COLORREF(0x00ED_6F_2F));
-        assert_eq!(parse_accent("c0392b"), COLORREF(0x002B_39_C0));
-        assert_eq!(parse_accent("bad"), COLORREF(0x00ED_6F_2F));
+        assert_eq!(parse_accent("#2f6fed"), COLORREF(0x00ED_6F2F));
+        assert_eq!(parse_accent("c0392b"), COLORREF(0x002B_39C0));
+        assert_eq!(parse_accent("bad"), COLORREF(0x00ED_6F2F));
     }
 
     #[test]
@@ -4335,9 +4373,9 @@ mod tests {
         assert!(!list_has_host(&list, "other.org"));
     }
 
-    #[test]
-    fn commands_stay_below_control_ids() {
+    // Инварианты нумерации проверяются на этапе компиляции.
+    const _: () = {
         assert!(CMD_ZOOM_LABEL < IDC_ADDR);
         assert!(ID_SET_CANCEL < ID_BM_LIST);
-    }
+    };
 }

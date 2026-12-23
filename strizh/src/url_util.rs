@@ -56,18 +56,6 @@ pub fn host_of(url: &str) -> Option<String> {
     Url::parse(url).ok().and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
 }
 
-pub fn is_http_url(url: &str) -> bool {
-    Url::parse(url).map(|u| matches!(u.scheme(), "http" | "https")).unwrap_or(false)
-}
-
-pub fn is_external_protocol(url: &str) -> bool {
-    if let Ok(parsed) = Url::parse(url) {
-        !matches!(parsed.scheme(), "http" | "https" | "about" | "data" | "blob")
-    } else {
-        false
-    }
-}
-
 fn looks_like_domain(input: &str) -> bool {
     let host = input.split('/').next().unwrap_or("");
     let host = host.split(':').next().unwrap_or("");

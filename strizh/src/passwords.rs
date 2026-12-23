@@ -901,7 +901,7 @@ mod tests {
     fn dpapi_roundtrip() {
         let data = "строж-контейнер-ключ-32байта-!!".as_bytes();
         let wrapped = dpapi_protect(data).expect("protect");
-        assert_ne!(&wrapped[..], &data[..]);
+        assert_ne!(wrapped.as_slice(), data);
         let back = dpapi_unprotect(&wrapped).expect("unprotect");
         assert_eq!(back, data);
     }
