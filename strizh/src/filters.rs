@@ -106,7 +106,7 @@ fn fetch(url: &str) -> Result<String, String> {
         let result = (|| -> Result<String, String> {
             WinHttpSendRequest(request, None, None, 0, 0, 0)
                 .map_err(|e| format!("WinHttpSendRequest: {e}"))?;
-            WinHttpReceiveResponse(request, None)
+            WinHttpReceiveResponse(request, std::ptr::null_mut())
                 .map_err(|e| format!("WinHttpReceiveResponse: {e}"))?;
             let mut status: u32 = 0;
             let mut size = std::mem::size_of::<u32>() as u32;
@@ -117,7 +117,7 @@ fn fetch(url: &str) -> Result<String, String> {
                 PCWSTR::null(),
                 Some(&mut status as *mut u32 as *mut _),
                 &mut size,
-                Some(&mut index),
+                &mut index,
             )
             .map_err(|e| format!("WinHttpQueryHeaders: {e}"))?;
             if !(200..300).contains(&status) {

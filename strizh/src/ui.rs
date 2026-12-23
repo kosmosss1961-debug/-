@@ -34,8 +34,8 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::{
-    EM_SETSEL, GetDlgCtrlID, BST_CHECKED, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS,
-    TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
+    EM_SETSEL, BST_CHECKED, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL,
+    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -149,10 +149,10 @@ const ACCENT_PALETTE: [&str; 6] = [
     "#16a085",
 ];
 
-static MAIN_HWND: OnceLock<HWND> = OnceLock::new();
+static MAIN_HWND: OnceLock<isize> = OnceLock::new();
 
 fn main_hwnd() -> Option<HWND> {
-    MAIN_HWND.get().copied()
+    MAIN_HWND.get().map(|&v| HWND(v as *mut c_void))
 }
 
 // ---------------------------------------------------------------------------
@@ -169,7 +169,12 @@ fn set_font(h: HWND) {
     }
     unsafe {
         let f = GetStockObject(DEFAULT_GUI_FONT);
-        let _ = SendMessageW(h, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(1));
+        let _ = SendMessageW(
+            h,
+            WM_SETFONT,
+            Some(WPARAM(f.0 as usize)),
+            Some(LPARAM(1)),
+        );
     }
 }
 
@@ -258,7 +263,7 @@ fn set_check(h: HWND, on: bool) {
         SendMessageW(
             h,
             BM_SETCHECK,
-            WPARAM(if on { BST_CHECKED.0 as usize } else { 0 }),
+            Some(WPARAM(if on { BST_CHECKED.0 as usize } else { 0 })),
             None,
         );
     }
@@ -267,13 +272,13 @@ fn set_check(h: HWND, on: bool) {
 fn combo_add(cb: HWND, text: &str) {
     let t = HSTRING::from(text);
     unsafe {
-        SendMessageW(cb, CB_ADDSTRING, None, LPARAM(t.as_ptr() as isize));
+        SendMessageW(cb, CB_ADDSTRING, None, Some(LPARAM(t.as_ptr() as isize)));
     }
 }
 
 fn combo_select(cb: HWND, idx: usize) {
     unsafe {
-        SendMessageW(cb, CB_SETCURSEL, WPARAM(idx), LPARAM(0));
+        SendMessageW(cb, CB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
     }
 }
 
@@ -292,8 +297,8 @@ fn combo_text(cb: HWND, idx: usize) -> String {
         SendMessageW(
             cb,
             CB_GETLBTEXT,
-            WPARAM(idx),
-            LPARAM(buf.as_mut_ptr() as isize),
+            Some(WPARAM(idx)),
+            Some(LPARAM(buf.as_mut_ptr() as isize)),
         )
     }
     .0;
@@ -307,7 +312,7 @@ fn combo_text(cb: HWND, idx: usize) -> String {
 fn lb_add(lb: HWND, text: &str) {
     let t = HSTRING::from(text);
     unsafe {
-        SendMessageW(lb, LB_ADDSTRING, None, LPARAM(t.as_ptr() as isize));
+        SendMessageW(lb, LB_ADDSTRING, None, Some(LPARAM(t.as_ptr() as isize)));
     }
 }
 
@@ -531,7 +536,7 @@ fn apply_dark_to_dialog(dlg: HWND) {
     let dark = match settings::global()
         .read()
         .map(|s| s.theme.clone())
-        .unwrap_or_else(|e| e.into_inner().clone())
+        .unwrap_or_else(|e| e.into_inner().theme.clone())
     {
         ThemeMode::Dark => true,
         ThemeMode::Light => false,
@@ -624,10 +629,10 @@ fn build_accel(s: &Settings) -> Option<HACCEL> {
     hotkeys::build_accel_table(&specs)
 }
 
-fn build_menu() -> Result<HMENU, String> {
+fn build_menu() -> windows::core::Result<HMENU> {
     unsafe {
-        let bar = CreateMenu().map_err(|e| format!("меню: {e}"))?;
-        let file = CreateMenu().map_err(|e| format!("меню: {e}"))?;
+        let bar = CreateMenu()?;
+        let file = CreateMenu()?;
         AppendMenuW(file, MF_STRING, CMD_NEW_TAB as usize, w!("Новая вкладка\tCtrl+T"))?;
         AppendMenuW(
             file,
@@ -645,7 +650,7 @@ fn build_menu() -> Result<HMENU, String> {
         AppendMenuW(file, MF_STRING, CMD_EXIT as usize, w!("Выход"))?;
         AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("Файл"))?;
 
-        let view = CreateMenu().map_err(|e| format!("меню: {e}"))?;
+        let view = CreateMenu()?;
         AppendMenuW(
             view,
             MF_STRING,
@@ -686,7 +691,7 @@ fn build_menu() -> Result<HMENU, String> {
         )?;
         AppendMenuW(bar, MF_POPUP, view.0 as usize, w!("Вид"))?;
 
-        let service = CreateMenu().map_err(|e| format!("меню: {e}"))?;
+        let service = CreateMenu()?;
         AppendMenuW(service, MF_STRING, CMD_SETTINGS as usize, w!("Настройки…"))?;
         AppendMenuW(service, MF_SEPARATOR, 0, w!(""))?;
         AppendMenuW(service, MF_STRING, CMD_ABOUT as usize, w!("О программе…"))?;
@@ -864,7 +869,7 @@ impl App {
 
     fn rebuild_accel(&mut self) {
         if let Some(old) = self.accel.take() {
-            hotkeys::free_accel_table(old);
+            unsafe { hotkeys::free_accel_table(old) };
         }
         self.accel = build_accel(&self.settings);
     }
@@ -890,12 +895,12 @@ impl App {
                 SendMessageW(
                     self.tabs,
                     TCM_INSERTITEMW,
-                    WPARAM(i),
-                    LPARAM(&item as *const TCITEMW as isize),
+                    Some(WPARAM(i)),
+                    Some(LPARAM(&item as *const TCITEMW as isize)),
                 );
             }
             if let Some(idx) = self.browser.tab_index(self.browser.active) {
-                SendMessageW(self.tabs, TCM_SETCURSEL, WPARAM(idx), LPARAM(0));
+                SendMessageW(self.tabs, TCM_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
             }
         }
     }
@@ -1122,7 +1127,7 @@ impl App {
         unsafe {
             let _ = SetFocus(Some(self.addr));
             if select_all {
-                let _ = SendMessageW(self.addr, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                let _ = SendMessageW(self.addr, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
             }
         }
     }
@@ -1139,7 +1144,7 @@ impl App {
         }
         unsafe {
             let _ = SetFocus(Some(self.find_edit));
-            let _ = SendMessageW(self.find_edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+            let _ = SendMessageW(self.find_edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
     }
 
@@ -2584,7 +2589,8 @@ fn show_settings_dialog(
         return None;
     };
     run_modal(owner, dlg);
-    outcome.borrow_mut().take()
+    let r = outcome.borrow_mut().take();
+    r
 }
 
 // ---------------------------------------------------------------------------
@@ -2618,7 +2624,7 @@ impl BookmarksState {
         };
         if let Some(b) = self.entries.get(i) {
             *self.outcome.borrow_mut() = Some(b.url.clone());
-            let _ = DestroyWindow(dlg);
+            unsafe { let _ = DestroyWindow(dlg); }
         }
     }
 
@@ -2722,7 +2728,7 @@ unsafe extern "system" fn bookmarks_wnd_proc(
                 ID_BM_CLOSE => {
                     let _ = DestroyWindow(hwnd);
                 }
-                ID_BM_LIST if code == LBN_DBLCLK => state.open(hwnd),
+                ID_BM_LIST if code == LBN_DBLCLK as u16 => state.open(hwnd),
                 _ => {}
             }
             LRESULT(0)
@@ -2767,7 +2773,8 @@ fn show_bookmarks_dialog(owner: HWND, store: Rc<RefCell<Store>>) -> Option<Strin
         return None;
     };
     run_modal(owner, dlg);
-    outcome.borrow_mut().take()
+    let r = outcome.borrow_mut().take();
+    r
 }
 
 // ---------------------------------------------------------------------------
@@ -2801,7 +2808,7 @@ impl HistoryState {
         };
         if let Some(h) = self.entries.get(i) {
             *self.outcome.borrow_mut() = Some(h.url.clone());
-            let _ = DestroyWindow(dlg);
+            unsafe { let _ = DestroyWindow(dlg); }
         }
     }
 
@@ -2909,7 +2916,7 @@ unsafe extern "system" fn history_wnd_proc(
                 ID_HI_CLOSE => {
                     let _ = DestroyWindow(hwnd);
                 }
-                ID_HI_LIST if code == LBN_DBLCLK => state.open(hwnd),
+                ID_HI_LIST if code == LBN_DBLCLK as u16 => state.open(hwnd),
                 _ => {}
             }
             LRESULT(0)
@@ -2954,7 +2961,8 @@ fn show_history_dialog(owner: HWND, store: Rc<RefCell<Store>>) -> Option<String>
         return None;
     };
     run_modal(owner, dlg);
-    outcome.borrow_mut().take()
+    let r = outcome.borrow_mut().take();
+    r
 }
 
 // ---------------------------------------------------------------------------
@@ -3214,7 +3222,7 @@ pub fn run() -> Result<(), String> {
         )
         .map_err(|e| format!("создание окна: {e}"))?
     };
-    let _ = MAIN_HWND.set(hwnd);
+    let _ = MAIN_HWND.set(hwnd.0 as isize);
 
     // Элементы управления.
     let addr = ctrl(
@@ -3340,7 +3348,7 @@ pub fn run() -> Result<(), String> {
         let _ = SetWindowSubclass(find_edit, Some(find_subclass), 2, hwnd.0 as usize);
     }
 
-    let menu = build_menu()?;
+    let menu = build_menu().map_err(|e| e.to_string())?;
     unsafe {
         let _ = SetMenu(hwnd, Some(menu));
     }
@@ -3441,7 +3449,7 @@ pub fn run() -> Result<(), String> {
             }
         };
         let handled = match accel {
-            Some(a) => unsafe { TranslateAcceleratorW(hwnd, a, &msg) } != 0,
+            Some(a) => unsafe { TranslateAcceleratorW(hwnd, a, &msg) != 0 },
             None => false,
         };
         if handled {

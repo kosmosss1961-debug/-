@@ -21,9 +21,9 @@ use webview2_com::{
     SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
     WebResourceRequestedEventHandler, string_from_pcwstr,
 };
-use windows::Win32::Foundation::{BOOL, HWND, RECT};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::core::{HSTRING, Interface, PCWSTR};
+use windows::core::{BOOL, HSTRING, Interface, PCWSTR};
 
 use crate::adblocker::{request_type_from_context, Adblocker, RequestDecision};
 use crate::darkmode;
@@ -865,7 +865,7 @@ impl Browser {
     /// Целевой уровень памяти для фоновой вкладки (ICoreWebView2_19).
     pub fn set_memory_target_low(&self, id: TabId, low: bool) {
         if let Ok(tab) = self.tab(id) {
-            if let Ok(wv19) = unsafe { tab.webview.cast::<ICoreWebView2_19>() } {
+            if let Ok(wv19) = tab.webview.cast::<ICoreWebView2_19>() {
                 let level = if low {
                     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
                 } else {

@@ -183,17 +183,17 @@ impl Store {
     }
 
     pub fn site_zoom(&self, host: &str) -> Result<Option<f64>, rusqlite::Error> {
-        let zoom: Option<f64> = self.conn.query_row("SELECT zoom FROM site_settings WHERE host=?1", params![host], |row| row.get(0)).optional()?;
+        let zoom: Option<Option<f64>> = self.conn.query_row("SELECT zoom FROM site_settings WHERE host=?1", params![host], |row| row.get(0)).optional()?;
         Ok(zoom.flatten())
     }
 
     pub fn site_adblock_enabled(&self, host: &str) -> Result<Option<bool>, rusqlite::Error> {
-        let enabled: Option<i64> = self.conn.query_row("SELECT adblock_enabled FROM site_settings WHERE host=?1", params![host], |row| row.get(0)).optional()?;
+        let enabled: Option<Option<i64>> = self.conn.query_row("SELECT adblock_enabled FROM site_settings WHERE host=?1", params![host], |row| row.get(0)).optional()?;
         Ok(enabled.flatten().map(|v| v != 0))
     }
 
     pub fn site_dark_mode(&self, host: &str) -> Result<Option<String>, rusqlite::Error> {
-        let mode: Option<String> = self.conn.query_row("SELECT dark_mode FROM site_settings WHERE host=?1", params![host], |row| row.get(0)).optional()?;
+        let mode: Option<Option<String>> = self.conn.query_row("SELECT dark_mode FROM site_settings WHERE host=?1", params![host], |row| row.get(0)).optional()?;
         Ok(mode.flatten())
     }
 

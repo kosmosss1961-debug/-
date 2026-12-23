@@ -20,13 +20,6 @@ pub enum RequestDecision {
     Block,
 }
 
-#[derive(Debug, Default)]
-pub struct EngineSnapshot {
-    pub engine: Option<Engine>,
-    pub list_count: usize,
-    pub rules_hint: usize,
-}
-
 pub struct Adblocker {
     engine: RwLock<Arc<Engine>>,
     enabled: Mutex<bool>,
@@ -107,11 +100,6 @@ impl Adblocker {
         } else {
             RequestDecision::Allow
         }
-    }
-
-    pub fn snapshot_info(&self) -> (bool, usize) {
-        let engine = self.engine.read().unwrap();
-        (self.is_enabled(), engine as *const Engine as usize != 0 as usize)
     }
 }
 
