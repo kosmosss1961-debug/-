@@ -122,6 +122,12 @@ pub struct Settings {
     pub site_zoom: HashMap<String, f64>,
     /// Свой фон страницы («#rrggbb» или пусто — фон сайта/темы).
     pub page_bg: String,
+    /// Пользовательский User-Agent (пусто — стандартный).
+    pub user_agent: String,
+    /// Разрешить DevTools (F12).
+    pub devtools_enabled: bool,
+    /// Загружать расширения Chromium из `%LOCALAPPDATA%\Strizh\Extensions`.
+    pub load_extensions: bool,
 }
 
 impl Default for Settings {
@@ -147,6 +153,9 @@ impl Default for Settings {
             site_adblock_exceptions: Vec::new(),
             site_zoom: HashMap::new(),
             page_bg: String::new(),
+            user_agent: String::new(),
+            devtools_enabled: true,
+            load_extensions: true,
         }
     }
 }
@@ -226,6 +235,9 @@ mod tests {
         let s = Settings::from_json(json).unwrap();
         assert_eq!(s.page_bg, "");
         assert_eq!(s.hotkeys.cycle_engine, "Ctrl+Shift+E");
+        assert_eq!(s.user_agent, "");
+        assert!(s.devtools_enabled);
+        assert!(s.load_extensions);
         // Новые поля переживают полный цикл сериализации.
         let round = Settings::from_json(&s.to_json().unwrap()).unwrap();
         assert_eq!(round, s);

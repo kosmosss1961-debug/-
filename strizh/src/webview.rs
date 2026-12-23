@@ -15,9 +15,10 @@ use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FindStartCompletedHandler,
-    HistoryChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    GetCookiesCompletedHandler, HistoryChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, ScriptDialogOpeningEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    ProfileAddBrowserExtensionCompletedHandler, ScriptDialogOpeningEventHandler,
     SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
     WebResourceRequestedEventHandler, string_from_pcwstr,
 };
@@ -69,6 +70,8 @@ pub struct Tab {
     pub dark_script_id: Option<String>,
     pub suspended: bool,
     pub blocked: u64,
+    /// Стандартный User-Agent вкладки — на случай сброса пользовательского.
+    pub default_ua: String,
 }
 
 pub struct Browser {
@@ -81,6 +84,8 @@ pub struct Browser {
     pub store: Rc<RefCell<Store>>,
     settings: Settings,
     sink: Rc<dyn AppEventSink>,
+    /// Расширения уже загружены в профиль (один раз на процесс).
+    extensions_loaded: bool,
 }
 
 fn rect_of(hwnd: HWND) -> RECT {
@@ -89,6 +94,23 @@ fn rect_of(hwnd: HWND) -> RECT {
         let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut r);
         r
     }
+}
+
+/// Текущий User-Agent вкладки (до наших переопределений).
+fn read_user_agent(wv: &ICoreWebView2) -> String {
+    unsafe {
+        if let Ok(st) = wv.Settings() {
+            if let Ok(st2) = st.cast::<ICoreWebView2Settings2>() {
+                let mut p = windows::core::PWSTR::null();
+                if st2.UserAgent(&mut p).is_ok() && !p.is_null() {
+                    let s = string_from_pcwstr(&PCWSTR(p.0));
+                    windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                    return s;
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 impl Browser {
@@ -110,6 +132,7 @@ impl Browser {
             store,
             settings,
             sink,
+            extensions_loaded: false,
         }
     }
 
@@ -143,6 +166,117 @@ impl Browser {
                     &handler,
                 );
             }
+            // User-Agent и DevTools — тоже живые настройки.
+            self.apply_web_settings(tab);
+        }
+        // Загрузка расширений, включённых после старта, — на первой вкладке.
+        if self.settings.load_extensions && !self.extensions_loaded {
+            if let Some(tab) = self.tabs.first() {
+                self.extensions_loaded = true;
+                self.load_extensions(&tab.webview);
+            }
+        }
+    }
+
+    /// Пользовательский User-Agent и DevTools для одной вкладки.
+    fn apply_web_settings(&self, tab: &Tab) {
+        unsafe {
+            if let Ok(st) = tab.webview.Settings() {
+                let _ = st.SetAreDevToolsEnabled(self.settings.devtools_enabled);
+                if let Ok(st2) = st.cast::<ICoreWebView2Settings2>() {
+                    let ua = if self.settings.user_agent.trim().is_empty() {
+                        tab.default_ua.clone()
+                    } else {
+                        self.settings.user_agent.trim().to_string()
+                    };
+                    if !ua.is_empty() {
+                        let _ = st2.SetUserAgent(&HSTRING::from(ua.as_str()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Открыть DevTools активной вкладки (F12).
+    pub fn open_devtools(&self, id: TabId) -> Result<(), String> {
+        if !self.settings.devtools_enabled {
+            return Err("DevTools отключены в настройках".into());
+        }
+        let tab = self.tab(id)?;
+        unsafe { tab.webview.OpenDevToolsWindow().map_err(|e| format!("DevTools: {e}")) }
+    }
+
+    /// Менеджер куков (берётся с активной вкладки).
+    pub fn cookie_manager(&self) -> Result<ICoreWebView2CookieManager, String> {
+        let tab = self
+            .active_tab()
+            .or_else(|| self.tabs.first())
+            .ok_or("нет вкладок")?;
+        unsafe { tab.webview.CookieManager().map_err(|e| format!("CookieManager: {e}")) }
+    }
+
+    /// Все куки профиля (синхронно, с прокруткой очереди сообщений).
+    pub fn fetch_cookies(
+        &self,
+    ) -> Result<(ICoreWebView2CookieManager, Vec<ICoreWebView2Cookie>), String> {
+        let mgr = self.cookie_manager()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+            let mut v = Vec::new();
+            if let (Ok(()), Some(list)) = (hr, list) {
+                unsafe {
+                    let mut n = 0u32;
+                    let _ = list.Count(&mut n);
+                    for i in 0..n {
+                        if let Ok(c) = list.GetValueAtIndex(i) {
+                            v.push(c);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(v);
+            Ok(())
+        }));
+        unsafe {
+            mgr.GetCookies(&HSTRING::from(""), &handler)
+                .map_err(|e| format!("GetCookies: {e}"))?;
+        }
+        let cookies =
+            webview2_com::wait_with_pump(rx).map_err(|e| format!("куки: {e:?}"))?;
+        Ok((mgr, cookies))
+    }
+
+    /// Загружает расширения из `%LOCALAPPDATA%\Strizh\Extensions\<папка>`
+    /// (unpacked-расширения Chromium). Один раз на профиль.
+    fn load_extensions(&self, webview: &ICoreWebView2) {
+        if !self.settings.load_extensions {
+            return;
+        }
+        let dir = crate::store::default_data_dir().join("Extensions");
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let profile = unsafe {
+            webview
+                .cast::<ICoreWebView2_13>()
+                .ok()
+                .and_then(|p| p.Profile().ok())
+        };
+        let Some(profile) = profile else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let hs = HSTRING::from(path.to_string_lossy().to_string());
+            let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
+                |_hr, _ext| Ok(()),
+            ));
+            unsafe {
+                let _ = profile.AddBrowserExtension(&hs, &handler);
+            }
         }
     }
 
@@ -161,6 +295,8 @@ impl Browser {
         unsafe {
             options.set_additional_browser_arguments(args);
             options.set_language("ru-RU".to_string());
+            // Расширения Chromium (ICoreWebView2EnvironmentOptions6).
+            options.set_are_browser_extensions_enabled(true);
         }
         let (tx, rx) = std::sync::mpsc::channel();
         unsafe {
@@ -239,7 +375,9 @@ impl Browser {
             settings_obj.SetIsStatusBarEnabled(false).ok();
             settings_obj.SetAreDefaultContextMenusEnabled(true).ok();
             settings_obj.SetIsZoomControlEnabled(false).ok(); // масштаб — нашими хоткеями
-            settings_obj.SetAreDevToolsEnabled(false).ok();
+            settings_obj
+                .SetAreDevToolsEnabled(self.settings.devtools_enabled)
+                .ok();
             settings_obj.SetIsScriptEnabled(true).ok();
             settings_obj.SetIsWebMessageEnabled(false).ok(); // сайты не шлют сообщения хосту
             settings_obj.SetAreHostObjectsAllowed(false).ok();
@@ -247,6 +385,7 @@ impl Browser {
             settings_obj.SetIsBuiltInErrorPageEnabled(true).ok();
         }
 
+        let default_ua = read_user_agent(&webview);
         let mut tab = Tab {
             id,
             controller,
@@ -257,10 +396,16 @@ impl Browser {
             dark_script_id: None,
             suspended: false,
             blocked: 0,
+            default_ua,
         };
 
         self.attach_handlers(&mut tab)?;
         self.register_dark_script(&mut tab)?;
+        self.apply_web_settings(&tab);
+        if !self.extensions_loaded {
+            self.extensions_loaded = true;
+            self.load_extensions(&tab.webview);
+        }
 
         // Фильтр блокировки: перехватываем все ресурсы.
         unsafe {

@@ -84,6 +84,9 @@ const CMD_MEMORY: u16 = 24;
 const CMD_TOGGLE_DARK: u16 = 25;
 const CMD_TOGGLE_ADBLOCK: u16 = 26;
 const CMD_CYCLE_ENGINE: u16 = 27; // смена поисковика (Ctrl+Shift+E)
+const CMD_DEVTOOLS: u16 = 29; // DevTools активной вкладки (F12)
+const CMD_COOKIES: u16 = 30; // менеджер куков
+const CMD_EXTFOLDER: u16 = 31; // папка расширений в Проводнике
 const CMD_ZOOM_LABEL: u16 = 199; // надпись масштаба (никогда не диспетчеризуется)
 
 // Идентификаторы элементов главного окна (>= 200)
@@ -142,6 +145,11 @@ const ID_SET_MINUTES: u16 = 419;
 const ID_SET_ASKDL: u16 = 420;
 const ID_SET_EXT: u16 = 422;
 const ID_SET_FOLDER: u16 = 424;
+// v1.2: User-Agent, DevTools, куков, расширения (свободные нечётные 407..415).
+const ID_SET_UA: u16 = 407;
+const ID_SET_DEVTOOLS: u16 = 409;
+const ID_SET_EXTON: u16 = 413;
+const ID_SET_EXPOPEN: u16 = 415;
 const ID_SET_TB_BASE: u16 = 430; // 13 чеков: 430..442
 const ID_SET_HK_BASE: u16 = 444; // 8 пар: (444+2i метка, 445+2i поле)
 // Списки фильтров сдвинуты: 460..461 заняты 9-й строкой горячих клавиш.
@@ -171,6 +179,10 @@ const ID_DL_LIST: u16 = 521;
 const ID_DL_OPEN: u16 = 522;
 const ID_DL_SHOW: u16 = 523;
 const ID_DL_CLOSE: u16 = 524;
+const ID_CK_LIST: u16 = 531;
+const ID_CK_DEL: u16 = 532;
+const ID_CK_DELALL: u16 = 533;
+const ID_CK_CLOSE: u16 = 534;
 
 const ACCENT_PALETTE: [&str; 6] = [
     "#2f6fed",
@@ -660,6 +672,7 @@ fn build_accel(s: &Settings) -> Option<HACCEL> {
         (CMD_DOWNLOADS, "Ctrl+J"),
         (CMD_NEXT_TAB, "Ctrl+Tab"),
         (CMD_PREV_TAB, "Ctrl+Shift+Tab"),
+        (CMD_DEVTOOLS, "F12"),
     ];
     hotkeys::build_accel_table(&specs)
 }
@@ -724,10 +737,23 @@ fn build_menu() -> windows::core::Result<HMENU> {
             CMD_MEMORY as usize,
             w!("Память процессов WebView2…"),
         )?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_DEVTOOLS as usize,
+            w!("DevTools (F12)"),
+        )?;
         AppendMenuW(bar, MF_POPUP, view.0 as usize, w!("Вид"))?;
 
         let service = CreateMenu()?;
         AppendMenuW(service, MF_STRING, CMD_SETTINGS as usize, w!("Настройки…"))?;
+        AppendMenuW(service, MF_STRING, CMD_COOKIES as usize, w!("Куков…"))?;
+        AppendMenuW(
+            service,
+            MF_STRING,
+            CMD_EXTFOLDER as usize,
+            w!("Папка расширений…"),
+        )?;
         AppendMenuW(service, MF_SEPARATOR, 0, w!(""))?;
         AppendMenuW(service, MF_STRING, CMD_ABOUT as usize, w!("О программе…"))?;
         AppendMenuW(bar, MF_POPUP, service.0 as usize, w!("Сервис"))?;
@@ -1139,6 +1165,15 @@ impl App {
             CMD_TOGGLE_DARK => self.toggle_site_dark(),
             CMD_TOGGLE_ADBLOCK => self.toggle_site_adblock(),
             CMD_CYCLE_ENGINE => self.cycle_search_engine(),
+            CMD_DEVTOOLS => {
+                if let Some(id) = self.browser.active_tab().map(|t| t.id) {
+                    if let Err(e) = self.browser.open_devtools(id) {
+                        self.status_hint = Some(e);
+                    }
+                }
+            }
+            CMD_COOKIES => show_cookies_dialog(self.hwnd, &self.browser),
+            CMD_EXTFOLDER => open_extensions_folder(self.hwnd),
             _ => {}
         }
     }
@@ -1932,6 +1967,7 @@ struct SettingsState {
     accent: HWND,
     list_url: HWND,
     list_hwnd: HWND,
+    ua: HWND,
     checks: Vec<(u16, HWND)>,
     hotkeys: [HWND; 9],
     lists: Vec<FilterList>,
@@ -2078,7 +2114,8 @@ impl SettingsState {
         mk_check(ID_SET_GPU, 178, "Аппаратное ускорение (диагностика)", self);
         mk_check(ID_SET_SUSPEND, 200, "Приостанавливать фоновые вкладки", self);
         mk_check(ID_SET_UNLOAD, 222, "Выгружать неактивные вкладки", self);
-        lbl(352, 222, 44, "через");
+        // «через N минут» — левее, чтобы правая колонка (UA/DevTools/куки/расширения) свободно стояла.
+        lbl(244, 222, 44, "через");
         self.minutes = ctrl(
             dlg,
             w!("EDIT"),
@@ -2086,15 +2123,62 @@ impl SettingsState {
             "30",
             WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             WS_EX_CLIENTEDGE,
-            398,
+            290,
             220,
             50,
             22,
             true,
         );
-        lbl(454, 222, 60, "минут");
+        lbl(344, 222, 60, "минут");
         mk_check(ID_SET_ASKDL, 244, "Спрашивать перед каждой загрузкой", self);
         mk_check(ID_SET_EXT, 266, "Подтверждать внешние протоколы", self);
+
+        // Правая колонка v1.2: User-Agent, DevTools, куки, расширения.
+        lbl(448, 156, 336, "User-Agent (пусто — стандартный)");
+        self.ua = ctrl(
+            dlg,
+            w!("EDIT"),
+            ID_SET_UA,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_EX_CLIENTEDGE,
+            448,
+            178,
+            336,
+            22,
+            true,
+        );
+        // Чеки правой колонки — отдельное замыкание: mk_check всегда x=16.
+        let mk_right = |id: u16, y: i32, text: &str, state: &mut Self| {
+            let h = ctrl(
+                dlg,
+                w!("BUTTON"),
+                id,
+                text,
+                WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                Default::default(),
+                448,
+                y,
+                336,
+                20,
+                true,
+            );
+            state.checks.push((id, h));
+        };
+        mk_right(ID_SET_DEVTOOLS, 206, "Разрешить DevTools (F12)", self);
+        mk_right(ID_SET_EXTON, 230, "Загружать расширения из папки", self);
+        self.btns.push((
+            mk_btn(
+                ID_SET_EXPOPEN,
+                "Открыть папку расширений",
+                448,
+                256,
+                336,
+                25,
+                dlg,
+            ),
+            ID_SET_EXPOPEN,
+        ));
 
         lbl(16, 294, 220, "Папка загрузок:");
         self.folder = ctrl(
@@ -2328,6 +2412,7 @@ impl SettingsState {
         combo_select(self.engine, eng);
         set_text(self.folder, &s.download_folder);
         set_text(self.minutes, &s.unload_after_minutes.to_string());
+        set_text(self.ua, &s.user_agent);
         // Тема: сначала ищем точное совпадение пресета (режим+акцент+фон),
         // иначе — по режиму окна (пользовательские акцент/фон сохраняются).
         let preset = THEME_PRESETS.iter().position(|p| {
@@ -2372,6 +2457,8 @@ impl SettingsState {
                 ID_SET_UNLOAD => s.unload_inactive_tabs,
                 ID_SET_ASKDL => s.ask_before_download,
                 ID_SET_EXT => s.confirm_external_protocols,
+                ID_SET_DEVTOOLS => s.devtools_enabled,
+                ID_SET_EXTON => s.load_extensions,
                 430 => s.toolbar.back,
                 431 => s.toolbar.forward,
                 432 => s.toolbar.reload,
@@ -2415,6 +2502,7 @@ impl SettingsState {
             _ => get_text(self.search),
         };
         s.download_folder = get_text(self.folder);
+        s.user_agent = get_text(self.ua);
         s.unload_after_minutes = get_text(self.minutes).trim().parse().unwrap_or(30);
         // Пресеты «Сепия/Ночь/Терминал» задают режим+акцент+фон целиком;
         // базовые (Системная/Светлая/Тёмная) меняют только режим и фон,
@@ -2459,6 +2547,8 @@ impl SettingsState {
                 ID_SET_UNLOAD => s.unload_inactive_tabs = on,
                 ID_SET_ASKDL => s.ask_before_download = on,
                 ID_SET_EXT => s.confirm_external_protocols = on,
+                ID_SET_DEVTOOLS => s.devtools_enabled = on,
+                ID_SET_EXTON => s.load_extensions = on,
                 430 => s.toolbar.back = on,
                 431 => s.toolbar.forward = on,
                 432 => s.toolbar.reload = on,
@@ -2711,6 +2801,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 ID_SET_CANCEL => {
                     let _ = DestroyWindow(hwnd);
                 }
+                ID_SET_EXPOPEN => open_extensions_folder(hwnd),
                 ID_SET_FL_ADD => state.add_list(hwnd),
                 ID_SET_FL_TOGGLE => state.toggle_list(hwnd),
                 ID_SET_FL_UPDATE => state.update_sel(hwnd),
@@ -2759,6 +2850,7 @@ fn show_settings_dialog(
         accent: null_hwnd(),
         list_url: null_hwnd(),
         list_hwnd: null_hwnd(),
+        ua: null_hwnd(),
         checks: Vec::new(),
         hotkeys: [null_hwnd(); 9],
         lists: Vec::new(),
@@ -3334,6 +3426,230 @@ fn show_downloads_dialog(owner: HWND, store: Rc<RefCell<Store>>) {
             (*(p as *mut DownloadsState)).reload(&store);
         }
     }
+    run_modal(owner, dlg);
+}
+
+// ---------------------------------------------------------------------------
+// Менеджер куков (v1.2)
+// ---------------------------------------------------------------------------
+
+struct CookiesState {
+    mgr: ICoreWebView2CookieManager,
+    cookies: Vec<ICoreWebView2Cookie>,
+    strings: Vec<String>,
+    list: HWND,
+}
+
+impl CookiesState {
+    fn new(mgr: ICoreWebView2CookieManager, cookies: Vec<ICoreWebView2Cookie>) -> Self {
+        let strings = cookies.iter().map(cookie_line).collect();
+        Self { mgr, cookies, strings, list: null_hwnd() }
+    }
+
+    fn refresh(&self) {
+        lb_reset(self.list);
+        for s in &self.strings {
+            lb_add(self.list, s);
+        }
+    }
+}
+
+/// Свойство куки: PWSTR-выход, память под COM-строку освобождаем.
+fn cookie_prop(read: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
+    unsafe {
+        let mut p = PWSTR::null();
+        if read(&mut p).is_ok() && !p.is_null() {
+            let s = webview2_com::string_from_pcwstr(&PCWSTR(p.0));
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+            s
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// «имя = значение (≤20 символов) · домен путь»
+fn cookie_line(c: &ICoreWebView2Cookie) -> String {
+    let name = cookie_prop(|p| unsafe { c.Name(p) });
+    let mut value = cookie_prop(|p| unsafe { c.Value(p) });
+    let domain = cookie_prop(|p| unsafe { c.Domain(p) });
+    let path = cookie_prop(|p| unsafe { c.Path(p) });
+    if value.chars().count() > 20 {
+        value = format!("{}…", value.chars().take(20).collect::<String>());
+    }
+    format!("{name} = {value} · {domain}{path}")
+}
+
+unsafe extern "system" fn cookies_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            let state = cs.lpCreateParams as *mut CookiesState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            let r = client_rect(hwnd);
+            (*state).list = ctrl(
+                hwnd,
+                w!("LISTBOX"),
+                ID_CK_LIST,
+                "",
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | WS_HSCROLL
+                    | WS_BORDER
+                    | WINDOW_STYLE(LBS_NOTIFY as u32)
+                    | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
+                Default::default(),
+                12,
+                12,
+                r.right - 24,
+                r.bottom - 70,
+                true,
+            );
+            let by = r.bottom - 38;
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_CK_DEL,
+                "Удалить",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                12,
+                by,
+                110,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_CK_DELALL,
+                "Удалить все",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                130,
+                by,
+                130,
+                26,
+                true,
+            );
+            ctrl(
+                hwnd,
+                w!("BUTTON"),
+                ID_CK_CLOSE,
+                "Закрыть",
+                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                Default::default(),
+                r.right - 122,
+                by,
+                110,
+                26,
+                true,
+            );
+            (*state).refresh();
+            apply_dark_to_dialog(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p == 0 {
+                return LRESULT(0);
+            }
+            let st = p as *mut CookiesState;
+            match id {
+                ID_CK_DEL => {
+                    if let Some(i) = lb_sel((*st).list) {
+                        if i < (*st).cookies.len() {
+                            let _ = (*st).mgr.DeleteCookie(&(*st).cookies[i]);
+                            (*st).cookies.remove(i);
+                            (*st).strings.remove(i);
+                            SendMessageW(
+                                (*st).list,
+                                LB_DELETESTRING,
+                                Some(WPARAM(i)),
+                                None,
+                            );
+                        }
+                    } else {
+                        msgbox(hwnd, "Выберите куку.");
+                    }
+                }
+                ID_CK_DELALL => {
+                    let _ = (*st).mgr.DeleteAllCookies();
+                    (*st).cookies.clear();
+                    (*st).strings.clear();
+                    lb_reset((*st).list);
+                }
+                ID_CK_CLOSE => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if p != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(p as *mut CookiesState));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Раскрыть `%LOCALAPPDATA%\Strizh\Extensions` в Проводнике (создав папку).
+fn open_extensions_folder(owner: HWND) {
+    let dir = store::default_data_dir().join("Extensions");
+    let _ = std::fs::create_dir_all(&dir);
+    unsafe {
+        let _ = ShellExecuteW(
+            Some(owner),
+            w!("open"),
+            HSTRING::from(dir.to_string_lossy().to_string()),
+            None::<&PCWSTR>,
+            None::<&PCWSTR>,
+            SW_SHOWNORMAL,
+        )
+        .ok();
+    }
+}
+
+/// Сервис → Куков…: все куки профиля, удаление одной/всех.
+fn show_cookies_dialog(owner: HWND, browser: &Browser) {
+    let (mgr, cookies) = match browser.fetch_cookies() {
+        Ok(x) => x,
+        Err(e) => {
+            msgbox(owner, &format!("Куков: {e}"));
+            return;
+        }
+    };
+    register_class(w!("StrizhCookies"), Some(cookies_wnd_proc));
+    let state = Box::new(CookiesState::new(mgr, cookies));
+    let ptr = Box::into_raw(state);
+    let Some(dlg) = create_dialog(
+        owner,
+        w!("StrizhCookies"),
+        w!("Куков — Стриж"),
+        640,
+        460,
+        ptr as *mut c_void,
+    ) else {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+        return;
+    };
     run_modal(owner, dlg);
 }
 
