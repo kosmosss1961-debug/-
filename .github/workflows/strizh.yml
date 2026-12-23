@@ -3,9 +3,10 @@ name: strizh
 on:
   push:
     paths: ['strizh/**', '.github/workflows/strizh.yml']
+    tags: ['v*']
 
 permissions:
-  contents: read
+  contents: write
   checks: write
 
 jobs:
@@ -65,6 +66,42 @@ jobs:
           name: strizh-windows-x64
           path: strizh/target/release/strizh.exe
           if-no-files-found: error
+
+      - name: Release (только на тегах v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          EXE=strizh/target/release/strizh.exe
+          NAME="strizh-${GITHUB_REF_NAME}-windows-x64.exe"
+          SUM=$(sha256sum "$EXE" | cut -d' ' -f1)
+          cat > /tmp/notes.md <<EOF
+          ## Стриж ${GITHUB_REF_NAME}
+
+          Компактный браузер для Windows 11 x64 на Rust + WebView2 (Chromium из ОС).
+
+          **В составе:** один файл (~2.4 МБ), нативный Win32-интерфейс, вкладки с
+          suspend фоновых, блокировщик рекламы (adblock-rust, EasyList/EasyPrivacy),
+          тёмная тема (Dark Reader + DWM), закладки/история/загрузки (SQLite),
+          поиск **Google / Яндекс / DuckDuckGo** и свой шаблон, настраиваемые
+          горячие клавиши, списки фильтров с фоновым обновлением.
+
+          **Требования:** Windows 11 x64, WebView2 Runtime (предустановлен в системе).
+
+          **sha256:** \`${SUM}\`
+          EOF
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$EXE#$NAME" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file /tmp/notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" "$EXE#$NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Стриж ${GITHUB_REF_NAME}" \
+              --notes-file /tmp/notes.md
+          fi
 
       - name: Publish logs
         if: always()
