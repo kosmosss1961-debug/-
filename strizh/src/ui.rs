@@ -26,11 +26,11 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontIndirectW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetStockObject, GetSysColorBrush, InvalidateRect, LineTo, MoveToEx,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, RoundRect, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, DEFAULT_GUI_FONT, FONT_CHARSET, FONT_QUALITY, HBRUSH, HGDIOBJ, HDC, LOGFONTW,
-    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    Ellipse, EndPaint, FillRect, GetStockObject, GetSysColorBrush, InvalidateRect, LineTo,
+    MoveToEx, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, RoundRect,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE, DT_CENTER, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, DEFAULT_GUI_FONT, FONT_CHARSET, FONT_QUALITY, HBRUSH, HGDIOBJ,
+    HDC, LOGFONTW, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -108,6 +108,11 @@ const CMD_MODE_ADVANCED: u16 = 45; // продвинутый режим инте
 const CMD_FULLSCREEN: u16 = 46; // полноэкранный режим (F11)
 const CMD_MODERN_CHROME: u16 = 47; // современный тёмный вид оболочки
 const CMD_BOOKMARK_BAR: u16 = 48; // полоса закладок под вкладками
+const CMD_COMPACT_TABS: u16 = 49; // компактная полоса вкладок
+const CMD_NTP_SHORTCUTS: u16 = 50; // ярлыки на новой вкладке
+const CMD_SIDEBAR: u16 = 51; // боковая панель закладок слева
+const CMD_SB_OPEN: u16 = 800; // панель: открыть выделенную закладку
+const CMD_SB_DELETE: u16 = 801; // панель: удалить выделенную закладку
 const CMD_BM_OPEN: u16 = 600; // полоса закладок: открыть (600+i)
 const CMD_BM_DELETE: u16 = 700; // полоса закладок: удалить (700+i)
 
@@ -128,6 +133,8 @@ const IDC_FIND_EDIT: u16 = 201;
 const IDC_TABS: u16 = 210;
 const IDC_STATUS: u16 = 211;
 const IDC_VIEWPORT: u16 = 212;
+const IDC_SIDEBAR: u16 = 213; // список закладок в боковой панели
+const IDC_SUGGEST: u16 = 214; // выпадающие подсказки адресной строки
 
 // Сообщения
 const WM_EVENTS: u32 = WM_APP; // очередь событий WebView2
@@ -186,6 +193,7 @@ const ID_SET_ASKDL: u16 = 420;
 const ID_SET_EXT: u16 = 422;
 const ID_SET_FOLDER: u16 = 424;
 const ID_SET_UI_LARGE: u16 = 426; // крупный интерфейс
+const ID_SET_WALLPAPER: u16 = 411; // обои новой вкладки
 const ID_SET_RESTORE: u16 = 428; // восстанавливать вкладки при запуске
 const ID_SET_COMPLEXITY: u16 = 429; // combo «Режим интерфейса»
 // v1.2: User-Agent, DevTools, куков, расширения (свободные нечётные 407..415).
@@ -235,13 +243,29 @@ const ID_PM_FILL: u16 = 546;
 const ID_PM_DEL: u16 = 547;
 const ID_PM_CLOSE: u16 = 548;
 
-const ACCENT_PALETTE: [&str; 6] = [
-    "#2f6fed",
-    "#c0392b",
-    "#27ae60",
-    "#8e44ad",
-    "#e67e22",
-    "#16a085",
+/// Обои новой вкладки (id, имя) — как в макете Lumen.
+const NTP_WALLPAPERS: [(&str, &str); 4] = [
+    ("none", "Чистый фон"),
+    ("alpine", "Альпийские сумерки"),
+    ("dune", "Светлые дюны"),
+    ("ocean", "Тихий горизонт"),
+];
+
+/// Ярлыки по умолчанию (пока закладок мало).
+const NTP_DEFAULT_SHORTCUTS: [(&str, &str); 4] = [
+    ("MDN Web Docs", "https://developer.mozilla.org/ru/docs/Web/API"),
+    ("GitHub", "https://github.com"),
+    ("Википедия", "https://ru.wikipedia.org/wiki/Веб-браузер"),
+    ("Hacker News", "https://news.ycombinator.com"),
+];
+
+/// Цветовые схемы как в макете: Океан, Графит, Шалфей, Охра, Индиго.
+const ACCENT_PALETTE: [&str; 5] = [
+    "#1a73e8",
+    "#475569",
+    "#1e7e5a",
+    "#b45309",
+    "#5b4ec4",
 ];
 
 static MAIN_HWND: OnceLock<isize> = OnceLock::new();
@@ -635,6 +659,54 @@ fn default_downloads() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// Простой base64 для встраивания обоев в HTML новой вкладки.
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len() * 4 / 3 + 4);
+    for ch in data.chunks(3) {
+        let b = [ch[0], *ch.get(1).unwrap_or(&0), *ch.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if ch.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if ch.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Раскодирование %XX в query-строке strizh://search?q=…
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Кодирование строки в percent-encoding для поискового шаблона.
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn parse_accent(hex: &str) -> COLORREF {
     let h = hex.trim().trim_start_matches('#');
     if h.len() == 6 {
@@ -765,6 +837,11 @@ struct App {
     addr_focused: bool,
     /// Кнопки полосы закладок: (команда, url, hwnd, ширина).
     bookmark_btns: Vec<(u16, String, HWND, i32)>,
+    /// Боковая панель закладок (слева) и выпадающие подсказки адреса.
+    sidebar: HWND,
+    suggest: HWND,
+    /// URL-ы текущих подсказок (индекс = строка в suggest).
+    suggest_items: Vec<String>,
 }
 
 unsafe fn app_mut(hwnd: HWND) -> Option<&'static mut App> {
@@ -893,6 +970,25 @@ fn build_menu() -> windows::core::Result<HMENU> {
             w!("Полоса закладок"),
         )?;
         AppendMenuW(view, MF_SEPARATOR, 0, w!(""))?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_COMPACT_TABS as usize,
+            w!("Компактные вкладки"),
+        )?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_NTP_SHORTCUTS as usize,
+            w!("Ярлыки на новой вкладке"),
+        )?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_SIDEBAR as usize,
+            w!("Панель закладок слева"),
+        )?;
+        AppendMenuW(view, MF_SEPARATOR, 0, w!(""))?;
         let mode_menu = CreateMenu()?;
         AppendMenuW(
             mode_menu,
@@ -955,7 +1051,13 @@ impl App {
         // В полноэкранном режиме (F11) оболочка скрыта — страница на весь клиент.
         let fs = self.fullscreen;
         let row1 = if fs { 0 } else { 34 };
-        let tabs_h = if fs { 0 } else { 26 };
+        let tabs_h = if fs {
+            0
+        } else if self.settings.compact_tabs {
+            20
+        } else {
+            26
+        };
         let find_h = if self.find_visible { 32 } else { 0 };
         let status_h = if fs { 0 } else { 22 };
         // Простой режим: панель чуть выше под крупный шрифт.
@@ -997,9 +1099,10 @@ impl App {
         }
 
         let mut tr = w - 6;
+        let tab_btn_h = tabs_h.saturating_sub(4).max(16);
         for (_, bh) in self.tab_row_btns.iter().rev() {
             tr -= 24;
-            move_to(*bh, tr, row1 + 3, 24, 22);
+            move_to(*bh, tr, row1 + 2, 24, tab_btn_h);
             tr -= 2;
         }
         move_to(self.tabs, 4, row1 + 2, (tr - 8).max(120), tabs_h);
@@ -1035,8 +1138,25 @@ impl App {
 
         move_to(self.status, 0, h - status_h, w, status_h);
 
+        // Боковая панель закладок слева (скрыта в полноэкранном режиме).
+        let side_w = if self.settings.sidebar_left && !fs { 240 } else { 0 };
+        unsafe {
+            let _ = ShowWindow(
+                self.sidebar,
+                if side_w > 0 { SW_SHOW } else { SW_HIDE },
+            );
+        }
+        if side_w > 0 {
+            let vy0 = row1 + tabs_h + bm_h + find_h;
+            move_to(self.sidebar, 0, vy0, side_w, (h - status_h - vy0).max(80));
+        }
+
         let vy = row1 + tabs_h + bm_h + find_h;
-        move_to(self.viewport, 0, vy, w, (h - status_h - vy).max(50));
+        move_to(self.viewport, side_w, vy, (w - side_w).max(100), (h - status_h - vy).max(50));
+        // Подсказки адресной строки прячем при любой переразметке.
+        unsafe {
+            let _ = ShowWindow(self.suggest, SW_HIDE);
+        }
         self.browser.relayout();
     }
 
@@ -1293,6 +1413,12 @@ impl App {
             CheckMenuItem(menu, CMD_MODERN_CHROME as u32, MF_BYCOMMAND.0 | mc);
             let bb = if self.settings.bookmarks_bar { MF_CHECKED.0 } else { 0 };
             CheckMenuItem(menu, CMD_BOOKMARK_BAR as u32, MF_BYCOMMAND.0 | bb);
+            let ct = if self.settings.compact_tabs { MF_CHECKED.0 } else { 0 };
+            CheckMenuItem(menu, CMD_COMPACT_TABS as u32, MF_BYCOMMAND.0 | ct);
+            let ns = if self.settings.ntp_shortcuts { MF_CHECKED.0 } else { 0 };
+            CheckMenuItem(menu, CMD_NTP_SHORTCUTS as u32, MF_BYCOMMAND.0 | ns);
+            let sb = if self.settings.sidebar_left { MF_CHECKED.0 } else { 0 };
+            CheckMenuItem(menu, CMD_SIDEBAR as u32, MF_BYCOMMAND.0 | sb);
         }
     }
 
@@ -1302,7 +1428,11 @@ impl App {
         if let Some(t) = self.browser.tabs.iter().find(|t| t.id == active) {
             unsafe {
                 if GetFocus() != self.addr {
-                    set_text(self.addr, &t.source);
+                    if t.source == "strizh://newtab" {
+                        set_text(self.addr, "");
+                    } else {
+                        set_text(self.addr, &t.source);
+                    }
                 }
             }
             let title = if t.title.is_empty() {
@@ -1360,8 +1490,14 @@ impl App {
                 self.navigate(&url);
             }
             CMD_NEW_TAB => {
-                if let Err(e) = self.browser.create_tab(None) {
-                    self.status_hint = Some(e);
+                match self.browser.create_tab(None) {
+                    Ok(id) => {
+                        let html = self.ntp_html();
+                        if let Err(e) = self.browser.show_ntp(id, &html) {
+                            self.status_hint = Some(e);
+                        }
+                    }
+                    Err(e) => self.status_hint = Some(e),
                 }
                 self.refresh_tab_views();
                 self.focus_address(true);
@@ -1450,6 +1586,35 @@ impl App {
                     "Полоса закладок скрыта".into()
                 });
                 self.update_status();
+            }
+            CMD_COMPACT_TABS => {
+                self.settings.compact_tabs = !self.settings.compact_tabs;
+                self.persist_settings();
+                self.sync_menu_checks();
+                self.layout();
+                self.status_hint = Some(if self.settings.compact_tabs {
+                    "Компактные вкладки включены".into()
+                } else {
+                    "Обычная полоса вкладок".into()
+                });
+                self.update_status();
+            }
+            CMD_NTP_SHORTCUTS => {
+                self.settings.ntp_shortcuts = !self.settings.ntp_shortcuts;
+                self.persist_settings();
+                self.sync_menu_checks();
+                self.status_hint = Some(if self.settings.ntp_shortcuts {
+                    "Ярлыки на новой вкладке включены".into()
+                } else {
+                    "Ярлыки на новой вкладке скрыты".into()
+                });
+                self.update_status();
+            }
+            CMD_SIDEBAR => {
+                self.settings.sidebar_left = !self.settings.sidebar_left;
+                self.persist_settings();
+                self.sync_menu_checks();
+                self.toggle_sidebar();
             }
             CMD_MODE_SIMPLE => self.set_complexity(ComplexityMode::Simple),
             CMD_MODE_NORMAL => self.set_complexity(ComplexityMode::Normal),
@@ -1640,6 +1805,327 @@ impl App {
         }
     }
 
+    /// Показать/скрыть боковую панель закладок по настройке.
+    fn toggle_sidebar(&mut self) {
+        if self.settings.sidebar_left {
+            self.fill_sidebar();
+            unsafe {
+                let _ = ShowWindow(self.sidebar, SW_SHOW);
+            }
+        } else {
+            unsafe {
+                let _ = ShowWindow(self.sidebar, SW_HIDE);
+            }
+        }
+        self.layout();
+    }
+
+    /// Заполнить список боковой панели из базы закладок.
+    fn fill_sidebar(&mut self) {
+        let entries = self.store.borrow().list_bookmarks().unwrap_or_default();
+        lb_reset(self.sidebar);
+        for b in &entries {
+            let line = if b.title.trim().is_empty() {
+                b.url.clone()
+            } else {
+                b.title.clone()
+            };
+            lb_add(self.sidebar, &line);
+        }
+    }
+
+    /// Открыть выделенную закладку боковой панели.
+    fn sidebar_open(&mut self) {
+        let Some(i) = lb_sel(self.sidebar) else {
+            return;
+        };
+        let entries = self.store.borrow().list_bookmarks().unwrap_or_default();
+        if let Some(b) = entries.get(i) {
+            let url = b.url.clone();
+            self.navigate(&url);
+        }
+    }
+
+    /// Удалить выделенную закладку боковой панели.
+    fn sidebar_delete(&mut self) {
+        let Some(i) = lb_sel(self.sidebar) else {
+            return;
+        };
+        let entries = self.store.borrow().list_bookmarks().unwrap_or_default();
+        if let Some(b) = entries.get(i) {
+            let _ = self.store.borrow().delete_bookmark(b.id);
+            self.status_hint = Some(format!("Закладка удалена: {}", b.title));
+        }
+        self.fill_sidebar();
+        self.rebuild_bookmark_bar();
+        self.update_status();
+    }
+
+    /// Обновить выпадающие подсказки адресной строки (история + закладки).
+    fn update_suggest(&mut self) {
+        unsafe {
+            if GetFocus() != self.addr {
+                self.hide_suggest();
+                return;
+            }
+        }
+        let text = get_text(self.addr);
+        let needle = text.trim().to_lowercase();
+        if needle.is_empty() {
+            self.hide_suggest();
+            return;
+        }
+        let mut items: Vec<(String, String)> = Vec::new();
+        {
+            let store = self.store.borrow();
+            for h in store.list_history(300).unwrap_or_default() {
+                if items.len() >= 8 {
+                    break;
+                }
+                if h.title.to_lowercase().contains(&needle)
+                    || h.url.to_lowercase().contains(&needle)
+                {
+                    if !items.iter().any(|(_, u)| u == &h.url) {
+                        items.push((h.title.clone(), h.url.clone()));
+                    }
+                }
+            }
+            for b in store.list_bookmarks().unwrap_or_default() {
+                if items.len() >= 8 {
+                    break;
+                }
+                if b.title.to_lowercase().contains(&needle)
+                    || b.url.to_lowercase().contains(&needle)
+                {
+                    if !items.iter().any(|(_, u)| u == &b.url) {
+                        items.push((b.title.clone(), b.url.clone()));
+                    }
+                }
+            }
+        }
+        if items.is_empty() {
+            self.hide_suggest();
+            return;
+        }
+        lb_reset(self.suggest);
+        for (title, url) in &items {
+            let label = if title.trim().is_empty() {
+                url.clone()
+            } else {
+                format!("{title} — {url}")
+            };
+            lb_add(self.suggest, &label);
+        }
+        self.suggest_items = items.into_iter().map(|(_, u)| u).collect();
+        unsafe {
+            let _ = SendMessageW(self.suggest, LB_SETCURSEL, Some(WPARAM(0)), Some(LPARAM(0)));
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(self.addr, &mut rc);
+            let h = ((self.suggest_items.len() as i32) * 24 + 6).min(300);
+            let _ = SetWindowPos(
+                self.suggest,
+                Some(HWND_TOP),
+                rc.left,
+                rc.bottom + 2,
+                (rc.right - rc.left).max(280),
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(self.suggest, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    /// Скрыть подсказки адресной строки.
+    fn hide_suggest(&mut self) {
+        unsafe {
+            let _ = ShowWindow(self.suggest, SW_HIDE);
+        }
+        self.suggest_items.clear();
+    }
+
+    /// Открыть выделенную подсказку (Enter / двойной клик).
+    fn open_suggest(&mut self, idx: Option<usize>) {
+        let idx = idx.or_else(|| lb_sel(self.suggest));
+        let Some(i) = idx else {
+            return;
+        };
+        if let Some(url) = self.suggest_items.get(i).cloned() {
+            self.hide_suggest();
+            self.navigate(&url);
+        }
+    }
+
+    /// HTML новой вкладки: обои, лого, поиск, ярлыки, футер (макет Lumen).
+    fn ntp_html(&self) -> String {
+        let wp = self.settings.ntp_wallpaper.as_str();
+        let (wp_name, wp_css) = match wp {
+            "none" => (
+                "Чистый фон",
+                "background:linear-gradient(160deg,#10161a 0%,#1b2530 100%)".to_string(),
+            ),
+            "dune" => (
+                "Светлые дюны",
+                format!(
+                    "background-image:url(data:image/jpeg;base64,{});background-size:cover;background-position:center",
+                    b64_encode(include_bytes!("../assets/ntp_dune.jpg"))
+                ),
+            ),
+            "ocean" => (
+                "Тихий горизонт",
+                format!(
+                    "background-image:url(data:image/jpeg;base64,{});background-size:cover;background-position:center",
+                    b64_encode(include_bytes!("../assets/ntp_ocean.jpg"))
+                ),
+            ),
+            _ => (
+                "Альпийские сумерки",
+                format!(
+                    "background-image:url(data:image/jpeg;base64,{});background-size:cover;background-position:center",
+                    b64_encode(include_bytes!("../assets/ntp_alpine.jpg"))
+                ),
+            ),
+        };
+        let accent = if self.settings.accent_color.starts_with('#') {
+            self.settings.accent_color.clone()
+        } else {
+            format!("#{}", self.settings.accent_color)
+        };
+
+        // Ярлыки: закладки пользователя + дефолтные + спец-плитки.
+        let mut tiles: Vec<(String, String, String)> = Vec::new(); // (title, url, glyph)
+        if self.settings.ntp_shortcuts {
+            let bm = self.store.borrow().list_bookmarks().unwrap_or_default();
+            for b in bm.iter().take(6) {
+                let title = if b.title.trim().is_empty() {
+                    b.url.clone()
+                } else {
+                    b.title.clone()
+                };
+                let glyph: String = title
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "★".into());
+                tiles.push((title, b.url.clone(), glyph));
+            }
+            for (t, u) in NTP_DEFAULT_SHORTCUTS {
+                if tiles.len() >= 6 {
+                    break;
+                }
+                if !tiles.iter().any(|x| x.1 == u) {
+                    tiles.push((
+                        t.to_string(),
+                        u.to_string(),
+                        t.chars().next().unwrap_or('★').to_uppercase().to_string(),
+                    ));
+                }
+            }
+            tiles.push(("Расширения".into(), "strizh://extensions".into(), "🧩".into()));
+            tiles.push(("Настройки".into(), "strizh://settings".into(), "⚙".into()));
+        }
+
+        let mut tiles_html = String::new();
+        for (title, url, glyph) in &tiles {
+            let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+            tiles_html.push_str(&format!(
+                "<a class=\"tile\" href=\"{}\"><span class=\"ic\">{}</span><span class=\"lb\">{}</span></a>",
+                esc(url),
+                esc(glyph),
+                esc(title),
+            ));
+        }
+        let shortcuts_style = if self.settings.ntp_shortcuts && !tiles.is_empty() {
+            ""
+        } else {
+            "display:none"
+        };
+
+        format!(
+            r#"<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Новая вкладка</title>
+<style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+html,body{{height:100%}}
+body{{font-family:'Segoe UI',system-ui,sans-serif;color:#eef3f7;{wp_css};
+background-color:#141b22;overflow:hidden}}
+.veil{{position:fixed;inset:0;background:linear-gradient(180deg,rgba(8,12,16,.45),rgba(8,12,16,.62))}}
+.wrap{{position:relative;height:100%;display:flex;flex-direction:column;padding:26px 44px}}
+nav{{align-self:flex-end;display:flex;gap:26px;font-size:14px}}
+nav a{{color:rgba(255,255,255,.85);text-decoration:none}}
+nav a:hover{{color:#fff;text-decoration:underline}}
+main{{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:34px;margin-top:-40px}}
+.logo{{font-size:64px;font-weight:700;letter-spacing:2px;text-shadow:0 2px 18px rgba(0,0,0,.45)}}
+form{{display:flex;align-items:center;gap:10px;width:min(620px,86%);background:rgba(255,255,255,.14);
+border:1px solid rgba(255,255,255,.3);border-radius:999px;padding:14px 22px;backdrop-filter:blur(6px)}}
+form input{{flex:1;background:none;border:none;outline:none;color:#fff;font-size:16px}}
+form input::placeholder{{color:rgba(255,255,255,.65)}}
+form button{{background:none;border:none;color:rgba(255,255,255,.85);font-size:17px;cursor:pointer}}
+#tiles{{display:grid;grid-template-columns:repeat(4,1fr);gap:26px 44px;{shortcuts_style}}}
+.tile{{display:flex;flex-direction:column;align-items:center;gap:10px;text-decoration:none;color:#fff;width:110px}}
+.tile .ic{{width:56px;height:56px;border-radius:50%;background:rgba(255,255,255,.92);color:#1b2530;
+display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:600;
+box-shadow:0 3px 10px rgba(0,0,0,.35);transition:transform .15s}}
+.tile:hover .ic{{transform:scale(1.08)}}
+.tile .lb{{font-size:13px;text-align:center;text-shadow:0 1px 6px rgba(0,0,0,.7)}}
+footer{{display:flex;justify-content:space-between;align-items:center;font-size:13px;color:rgba(255,255,255,.75)}}
+footer .cfg{{display:flex;align-items:center;gap:8px;background:rgba(255,255,255,.16);
+border:1px solid rgba(255,255,255,.3);color:#fff;border-radius:999px;padding:9px 18px;
+text-decoration:none;font-size:14px}}
+footer .cfg:hover{{background:rgba(255,255,255,.26)}}
+.accent{{color:{accent}}}
+</style></head>
+<body>
+<div class="veil"></div>
+<div class="wrap">
+<nav><a href="strizh://bookmarks">Закладки</a><a href="strizh://history">История</a></nav>
+<main>
+<div class="logo">Стриж</div>
+<form action="strizh://search" method="get">
+<button type="submit" aria-label="Поиск">🔍</button>
+<input name="q" autocomplete="off" placeholder="Найдите в сети или введите адрес страницы">
+</form>
+<div id="tiles">{tiles_html}</div>
+</main>
+<footer><span>Фон: {wp_name}</span><a class="cfg" href="strizh://settings">⚙ Настроить Стриж</a></footer>
+</div>
+</body></html>"#,
+            wp_css = wp_css,
+            accent = accent,
+            tiles_html = tiles_html,
+            shortcuts_style = shortcuts_style,
+            wp_name = wp_name,
+        )
+    }
+
+    /// Внутренние ссылки strizh://… (новая вкладка и её кнопки).
+    fn handle_strizh_url(&mut self, rest: &str) {
+        let (cmd, query) = match rest.split_once('?') {
+            Some((c, q)) => (c, Some(q)),
+            None => (rest, None),
+        };
+        match cmd {
+            "search" => {
+                let raw = percent_decode(query.unwrap_or(""));
+                let q = raw.trim();
+                if !q.is_empty() {
+                    // Поисковый запрос или прямой URL — как в адресной строке.
+                    let url = self
+                        .settings
+                        .search_template
+                        .replace("{q}", &percent_encode(q));
+                    self.navigate(&url);
+                }
+            }
+            "settings" => self.dispatch(CMD_SETTINGS),
+            "bookmarks" => self.dispatch(CMD_BOOKMARKS),
+            "history" => self.dispatch(CMD_HISTORY),
+            "extensions" => self.dispatch(CMD_EXTFOLDER),
+            _ => {}
+        }
+    }
+
     /// Полоса закладок видима (включена настройкой и не в полноэкранном режиме).
     fn bookmark_visible(&self) -> bool {
         self.settings.bookmarks_bar && !self.fullscreen
@@ -1684,6 +2170,7 @@ impl App {
             }
             self.bookmark_btns.push((cmd, b.url.clone(), h, w));
         }
+        self.fill_sidebar();
         self.layout();
     }
 
@@ -2189,24 +2676,30 @@ impl App {
                 });
                 self.update_status();
             }
-            TabEvent::ExternalScheme(url) => unsafe {
-                let res = MessageBoxW(
+            TabEvent::ExternalScheme(url) => {
+                if let Some(rest) = url.strip_prefix("strizh://") {
+                    self.handle_strizh_url(rest);
+                } else {
+                    unsafe {
+                        let res = MessageBoxW(
                     Some(self.hwnd),
                     &HSTRING::from(format!("Перейти во внешнее приложение?\n\n{url}")),
                     w!("Внешняя ссылка"),
                     MB_YESNO | MB_ICONQUESTION,
                 );
-                if res == IDYES {
-                    let _ = ShellExecuteW(
-                        Some(self.hwnd),
-                        w!("open"),
-                        &HSTRING::from(url.as_str()),
-                        None::<&PCWSTR>,
-                        None::<&PCWSTR>,
-                        SW_SHOWNORMAL,
-                    );
+                        if res == IDYES {
+                            let _ = ShellExecuteW(
+                                Some(self.hwnd),
+                                w!("open"),
+                                &HSTRING::from(url.as_str()),
+                                None::<&PCWSTR>,
+                                None::<&PCWSTR>,
+                                SW_SHOWNORMAL,
+                            );
+                        }
+                    }
                 }
-            },
+            }
             TabEvent::ProcessFailed(text) => unsafe {
                 let _ = MessageBoxW(
                     Some(self.hwnd),
@@ -2246,9 +2739,30 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u16;
+            let notif = (wparam.0 >> 16) as u32;
             if (CMD_BM_OPEN..CMD_BM_DELETE + 100).contains(&id) {
                 if let Some(app) = app_mut(hwnd) {
                     app.bookmark_bar_action(id);
+                }
+            } else if id == IDC_ADDR && notif == EN_CHANGE {
+                if let Some(app) = app_mut(hwnd) {
+                    app.update_suggest();
+                }
+            } else if id == IDC_SUGGEST && notif == LBN_DBLCLK {
+                if let Some(app) = app_mut(hwnd) {
+                    app.open_suggest(None);
+                }
+            } else if id == IDC_SIDEBAR && notif == LBN_DBLCLK {
+                if let Some(app) = app_mut(hwnd) {
+                    app.sidebar_open();
+                }
+            } else if id == CMD_SB_OPEN {
+                if let Some(app) = app_mut(hwnd) {
+                    app.sidebar_open();
+                }
+            } else if id == CMD_SB_DELETE {
+                if let Some(app) = app_mut(hwnd) {
+                    app.sidebar_delete();
                 }
             } else if id != 0 && id < 200 {
                 if let Some(app) = app_mut(hwnd) {
@@ -2500,19 +3014,43 @@ unsafe extern "system" fn addr_subclass(
     refdata: usize,
 ) -> LRESULT {
     if msg == WM_CHAR && wparam.0 == 13 {
-        let text = get_text(hwnd);
+        // Enter: открытые подсказки — переход к выделенной, иначе ввод.
         if let Some(app) = app_mut(HWND(refdata as *mut c_void)) {
+            if !app.suggest_items.is_empty() {
+                let sel = lb_sel(app.suggest);
+                if sel.is_some() {
+                    app.open_suggest(sel);
+                    return LRESULT(0);
+                }
+            }
+            let text = get_text(hwnd);
             app.navigate_from_address(&text);
         }
         return LRESULT(0);
     }
     if msg == WM_KEYDOWN && wparam.0 == 27 {
         if let Some(app) = app_mut(HWND(refdata as *mut c_void)) {
+            if !app.suggest_items.is_empty() {
+                app.hide_suggest();
+                return LRESULT(0);
+            }
             if let Some(t) = app.browser.active_tab() {
                 let _ = t.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
         }
         return LRESULT(0);
+    }
+    if msg == WM_KILLFOCUS {
+        // Клик по подсказкам: курсор ещё над ними — не прячем.
+        if let Some(app) = app_mut(HWND(refdata as *mut c_void)) {
+            if !app.suggest_items.is_empty() {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                if WindowFromPoint(pt) != app.suggest {
+                    app.hide_suggest();
+                }
+            }
+        }
     }
     if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
         if let Some(app) = app_mut(HWND(refdata as *mut c_void)) {
@@ -2597,6 +3135,38 @@ unsafe extern "system" fn tabs_subclass(
                 let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
                 if len > 0 {
                     let _ = SetBkMode(hdc, TRANSPARENT);
+                    // Аватар-буква (имитация фавикона) — кружок слева от заголовка.
+                    let glyph_u = buf[0];
+                    let glyph: String = std::char::from_u32(glyph_u as u32)
+                        .map(|c| c.to_uppercase().collect())
+                        .unwrap_or_default();
+                    if !glyph.is_empty() {
+                        let cy = (rc_i.top + rc_i.bottom) / 2;
+                        let pen = CreatePen(PS_SOLID, 1, COL_BTN_PRESS);
+                        let br = CreateSolidBrush(COL_BTN_PRESS);
+                        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                        let old_br = SelectObject(hdc, HGDIOBJ(br.0));
+                        let _ = Ellipse(hdc, rc_i.left + 6, cy - 7, rc_i.left + 20, cy + 7);
+                        let _ = SelectObject(hdc, old_br);
+                        let _ = SelectObject(hdc, old_pen);
+                        let _ = DeleteObject(HGDIOBJ(pen.0));
+                        let _ = DeleteObject(HGDIOBJ(br.0));
+                        let mut rc_g = RECT {
+                            left: rc_i.left + 6,
+                            top: cy - 7,
+                            right: rc_i.left + 20,
+                            bottom: cy + 7,
+                        };
+                        let mut g: Vec<u16> = glyph.encode_utf16().collect();
+                        let _ = SetTextColor(hdc, COL_TEXT);
+                        let _ = DrawTextW(
+                            hdc,
+                            &mut g,
+                            &mut rc_g,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        rc_i.left += 18;
+                    }
                     let _ = SetTextColor(hdc, if active { COL_TEXT } else { COL_TEXT_DIM });
                     let _ = DrawTextW(
                         hdc,
@@ -2687,6 +3257,55 @@ unsafe extern "system" fn flat_btn_subclass(
             }
         }
         _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/// Боковая панель закладок: двойной клик открывает (LBN_DBLCLK),
+/// правый клик — «Открыть» / «Удалить».
+unsafe extern "system" fn sidebar_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    refdata: usize,
+) -> LRESULT {
+    if msg == WM_RBUTTONUP {
+        if lb_sel(hwnd).is_some() {
+            let main = HWND(refdata as *mut c_void);
+            if let Ok(menu) = CreatePopupMenu() {
+                let _ = AppendMenuW(menu, MF_STRING, CMD_SB_OPEN as usize, w!("Открыть"));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_SB_DELETE as usize,
+                    w!("Удалить закладку"),
+                );
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let cmd = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    pt.x,
+                    pt.y,
+                    None,
+                    main,
+                    None,
+                );
+                let _ = DestroyMenu(menu);
+                if cmd.0 != 0 {
+                    let _ = SendMessageW(
+                        main,
+                        WM_COMMAND,
+                        Some(WPARAM(cmd.0 as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+            }
+            return LRESULT(0);
+        }
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
@@ -2825,6 +3444,7 @@ struct SettingsState {
     list_hwnd: HWND,
     ua: HWND,
     complexity: HWND,
+    wallpaper: HWND,
     checks: Vec<(u16, HWND)>,
     hotkeys: [HWND; 9],
     lists: Vec<FilterList>,
@@ -3074,6 +3694,25 @@ impl SettingsState {
         );
         lbl(244, 318, 544, "пусто — папка «Загрузки» пользователя");
 
+        // Обои новой вкладки (правая колонка, под чеками).
+        lbl(448, 344, 142, "Обои новой вкладки:");
+        self.wallpaper = ctrl(
+            dlg,
+            w!("COMBOBOX"),
+            ID_SET_WALLPAPER,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            Default::default(),
+            594,
+            340,
+            190,
+            240,
+            true,
+        );
+        for (_, name) in NTP_WALLPAPERS {
+            combo_add(self.wallpaper, name);
+        }
+
         // Панель инструментов
         ctrl(
             dlg,
@@ -3083,7 +3722,7 @@ impl SettingsState {
             WINDOW_STYLE(BS_GROUPBOX as u32),
             Default::default(),
             16,
-            344,
+            368,
             772,
             86,
             true,
@@ -3106,7 +3745,7 @@ impl SettingsState {
         for (i, name) in TB.iter().enumerate() {
             let id = ID_SET_TB_BASE + i as u16;
             let x = 28 + (i % 7) as i32 * 108;
-            let y = 366 + (i / 7) as i32 * 24;
+            let y = 390 + (i / 7) as i32 * 24;
             let h = ctrl(
                 dlg,
                 w!("BUTTON"),
@@ -3132,7 +3771,7 @@ impl SettingsState {
             WINDOW_STYLE(BS_GROUPBOX as u32),
             Default::default(),
             16,
-            438,
+            462,
             772,
             140,
             true,
@@ -3153,7 +3792,7 @@ impl SettingsState {
             let row = (i % 5) as i32;
             let x_lbl = 28 + col * 372;
             let x_ed = x_lbl + 148;
-            let y = 460 + row * 24;
+            let y = 484 + row * 24;
             lbl(x_lbl, y + 2, 144, name);
             let ed = ctrl(
                 dlg,
@@ -3180,7 +3819,7 @@ impl SettingsState {
             WINDOW_STYLE(BS_GROUPBOX as u32),
             Default::default(),
             16,
-            586,
+            610,
             772,
             148,
             true,
@@ -3193,7 +3832,7 @@ impl SettingsState {
             WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             WS_EX_CLIENTEDGE,
             28,
-            608,
+            632,
             744,
             22,
             true,
@@ -3211,7 +3850,7 @@ impl SettingsState {
                 | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
             Default::default(),
             28,
-            634,
+            658,
             744,
             62,
             true,
@@ -3225,7 +3864,7 @@ impl SettingsState {
                 WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 Default::default(),
                 x,
-                700,
+                724,
                 108,
                 24,
                 true,
@@ -3324,6 +3963,13 @@ impl SettingsState {
                 DarkMode::System => 1,
                 DarkMode::Always => 2,
             },
+        );
+        combo_select(
+            self.wallpaper,
+            NTP_WALLPAPERS
+                .iter()
+                .position(|(id, _)| *id == s.ntp_wallpaper.as_str())
+                .unwrap_or(1),
         );
         unsafe {
             SendMessageW(self.accent, CB_RESETCONTENT, None, None);
@@ -3436,6 +4082,11 @@ impl SettingsState {
             Some(2) => ComplexityMode::Advanced,
             _ => ComplexityMode::Normal,
         };
+        if let Some(i) = combo_sel(self.wallpaper) {
+            if let Some((id, _)) = NTP_WALLPAPERS.get(i) {
+                s.ntp_wallpaper = id.to_string();
+            }
+        }
         for (id, h) in &self.checks {
             let on = get_check(*h);
             match *id {
@@ -3771,6 +4422,7 @@ fn show_settings_dialog(
         list_hwnd: null_hwnd(),
         ua: null_hwnd(),
         complexity: null_hwnd(),
+        wallpaper: null_hwnd(),
         checks: Vec::new(),
         hotkeys: [null_hwnd(); 9],
         lists: Vec::new(),
@@ -5112,10 +5764,51 @@ pub fn run(incognito: bool) -> Result<(), String> {
         false,
     );
 
+    // Боковая панель закладок (показывается настройкой «Панель закладок слева»).
+    let sidebar = ctrl(
+        hwnd,
+        w!("LISTBOX"),
+        IDC_SIDEBAR,
+        "",
+        WS_TABSTOP
+            | WS_VSCROLL
+            | WS_BORDER
+            | WINDOW_STYLE(LBS_NOTIFY as u32)
+            | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
+        Default::default(),
+        0,
+        0,
+        240,
+        300,
+        false,
+    );
+    // Выпадающие подсказки адресной строки (popup, без активации).
+    let suggest = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("LISTBOX"),
+            &HSTRING::new(),
+            WS_POPUP
+                | WS_BORDER
+                | WS_VSCROLL
+                | WINDOW_STYLE(LBS_NOTIFY as u32)
+                | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
+            0,
+            0,
+            320,
+            200,
+            Some(hwnd),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| null_hwnd())
+    };
     unsafe {
         let _ = SetWindowSubclass(addr, Some(addr_subclass), 1, hwnd.0 as usize);
         let _ = SetWindowSubclass(find_edit, Some(find_subclass), 2, hwnd.0 as usize);
         let _ = SetWindowSubclass(tabs, Some(tabs_subclass), 3, hwnd.0 as usize);
+        let _ = SetWindowSubclass(sidebar, Some(sidebar_subclass), 4, hwnd.0 as usize);
         for h in [find_go, find_prev, find_next, find_close] {
             let _ = SetWindowSubclass(h, Some(flat_btn_subclass), 1, hwnd.0 as usize);
         }
@@ -5149,6 +5842,9 @@ pub fn run(incognito: bool) -> Result<(), String> {
         zoom_label: null_hwnd(),
         find_edit,
         find_controls: vec![find_edit, find_go, find_prev, find_next, find_close],
+        sidebar,
+        suggest,
+        suggest_items: Vec::new(),
         toolbar_left: Vec::new(),
         toolbar_right: Vec::new(),
         tab_row_btns: Vec::new(),
@@ -5184,6 +5880,9 @@ pub fn run(incognito: bool) -> Result<(), String> {
         addr_pill: RECT { left: 0, top: 0, right: 0, bottom: 0 },
         addr_focused: false,
         bookmark_btns: Vec::new(),
+        sidebar: null_hwnd(),
+        suggest: null_hwnd(),
+        suggest_items: Vec::new(),
     });
 
     app.browser.set_adblock_enabled(app.settings.adblock_enabled);
@@ -5197,6 +5896,7 @@ pub fn run(incognito: bool) -> Result<(), String> {
     app.rebuild_accel();
     app.rebuild_toolbar();
     app.rebuild_bookmark_bar();
+    app.toggle_sidebar();
     app.apply_theme();
     app.update_timer();
     app.sync_menu_checks();

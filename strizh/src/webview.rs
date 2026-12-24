@@ -340,6 +340,23 @@ impl Browser {
         }
     }
 
+    /// Показать новую вкладку (NTP): локальный HTML-экран с обоями,
+    /// поиском и ярлыками. source фиксируется как strizh://newtab.
+    pub fn show_ntp(&mut self, id: TabId, html: &str) -> Result<(), String> {
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or_else(|| "вкладка не найдена".to_string())?;
+        unsafe {
+            tab.webview
+                .NavigateToString(&HSTRING::from(html))
+                .map_err(|e| format!("NavigateToString: {e}"))?;
+        }
+        tab.source = "strizh://newtab".to_string();
+        Ok(())
+    }
+
     pub fn create_tab(&mut self, initial_url: Option<&str>) -> Result<TabId, String> {
         let id = self.next_id;
         self.next_id += 1;

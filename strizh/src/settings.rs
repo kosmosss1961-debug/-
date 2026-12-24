@@ -141,6 +141,14 @@ pub struct Settings {
     pub modern_chrome: bool,
     /// Полоса закладок под строкой вкладок.
     pub bookmarks_bar: bool,
+    /// Обои новой вкладки: "none" | "alpine" | "dune" | "ocean".
+    pub ntp_wallpaper: String,
+    /// Ярлыки (сетка закладок) на новой вкладке.
+    pub ntp_shortcuts: bool,
+    /// Компактная полоса вкладок.
+    pub compact_tabs: bool,
+    /// Боковая панель закладок слева.
+    pub sidebar_left: bool,
 }
 
 impl Default for Settings {
@@ -150,7 +158,7 @@ impl Default for Settings {
             home_page: "https://duckduckgo.com".to_string(),
             search_template: "https://duckduckgo.com/?q={q}".to_string(),
             theme: ThemeMode::System,
-            accent_color: "#3ecf8e".to_string(),
+            accent_color: "#1a73e8".to_string(),
             dark_mode: DarkMode::System,
             adblock_enabled: true,
             hardware_acceleration: true,
@@ -174,6 +182,10 @@ impl Default for Settings {
             complexity: ComplexityMode::Normal,
             modern_chrome: true,
             bookmarks_bar: true,
+            ntp_wallpaper: "alpine".to_string(),
+            ntp_shortcuts: true,
+            compact_tabs: false,
+            sidebar_left: false,
         }
     }
 }
