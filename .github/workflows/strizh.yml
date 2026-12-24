@@ -59,48 +59,11 @@ jobs:
           Get-Content $so -ErrorAction SilentlyContinue | Out-File -Append -Encoding utf8 $out
           Get-Content $se -ErrorAction SilentlyContinue | Out-File -Append -Encoding utf8 $out
 
-          # Проверка диалога настроек: он должен СОЗДАТЬСЯ, БЫТЬ ВИДИМЫМ
-          # и ОТВЕЧАТЬ (регрессия: раньше диалог оставался скрытым,
-          # владелец блокировался — приложение «не отвечало»).
+          # Проверка диалога настроек (скрипт): окно создаётся, видно и отвечает.
           $dlgOk = $false
           if ($alive) {
-            try {
-              Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public class StrizhSmoke {
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)]
-  public static extern IntPtr FindWindow(string cls, string title);
-  [DllImport("user32.dll")]
-  public static extern bool IsWindowVisible(IntPtr h);
-  [DllImport("user32.dll")]
-  public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
-  [DllImport("user32.dll")]
-  public static extern IntPtr PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
-}
-"@
-              $r = [IntPtr]::Zero
-              $main = [StrizhSmoke]::FindWindow("StrizhMain", $null)
-              # WM_COMMAND / CMD_SETTINGS = 18
-              [void][StrizhSmoke]::SendMessageTimeout($main, 0x0111, [IntPtr]18, [IntPtr]::Zero, 2, 3000, [ref]$r)
-              Start-Sleep -Seconds 3
-              $dlg = [StrizhSmoke]::FindWindow("StrizhSettings", $null)
-              $visible = ($dlg -ne [IntPtr]::Zero) -and [StrizhSmoke]::IsWindowVisible($dlg)
-              $responds = $false
-              if ($dlg -ne [IntPtr]::Zero) {
-                $r2 = [IntPtr]::Zero
-                $responds = [StrizhSmoke]::SendMessageTimeout($dlg, 0, [IntPtr]::Zero, [IntPtr]::Zero, 2, 2000, [ref]$r2) -ne [IntPtr]::Zero
-              }
-              # WM_CLOSE — закрыть диалог, владелец должен снова отвечать
-              if ($dlg -ne [IntPtr]::Zero) { [void][StrizhSmoke]::PostMessage($dlg, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
-              Start-Sleep -Seconds 2
-              $r3 = [IntPtr]::Zero
-              $mainOk = [StrizhSmoke]::SendMessageTimeout($main, 0, [IntPtr]::Zero, [IntPtr]::Zero, 2, 2000, [ref]$r3) -ne [IntPtr]::Zero
-              $dlgOk = $visible -and $responds -and $mainOk
-              "dialog_visible=$visible dialog_responds=$responds main_responds=$mainOk" | Out-File -Append -Encoding utf8 $out
-            } catch {
-              "smoke-dialog error: $_" | Out-File -Append -Encoding utf8 $out
-            }
+            pwsh -NoProfile -File strizh/scripts/smoke-dialog.ps1 -ProcessId $p.Id *>&1 | Out-File -Append -Encoding utf8 $out
+            $dlgOk = ($LASTEXITCODE -eq 0)
           }
 
           $fail = (-not $alive) -or (-not $dlgOk)
