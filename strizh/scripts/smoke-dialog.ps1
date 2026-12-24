@@ -27,6 +27,21 @@ public class StrizhSmoke {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     public static extern int GetWindowText(IntPtr h, StringBuilder s, int max);
 
+    public static IntPtr FindInProcess(uint wantPid, string cls) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, l) => {
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            if (pid == wantPid) {
+                var c = new StringBuilder(256);
+                GetClassName(h, c, 256);
+                if (c.ToString() == cls) { found = h; return false; }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
     public static List<string> ListWindows(uint wantPid) {
         var result = new List<string>();
         EnumWindows((h, l) => {
@@ -46,10 +61,10 @@ public class StrizhSmoke {
 }
 "@
 
-$main = [StrizhSmoke]::FindWindow("StrizhMain", $null)
+[uint32]$pid32 = $ProcessId
+$main = [StrizhSmoke]::FindInProcess($pid32, "StrizhMain")
 if ($main -eq [IntPtr]::Zero) {
     Write-Output "main_window=not_found"
-    [uint32]$pid32 = $ProcessId
     foreach ($line in [StrizhSmoke]::ListWindows($pid32)) { Write-Output "win: $line" }
     exit 1
 }
@@ -59,7 +74,7 @@ $r = [IntPtr]::Zero
 [void][StrizhSmoke]::SendMessageTimeout($main, 0x0111, [IntPtr]18, [IntPtr]::Zero, 2, 3000, [ref]$r)
 Start-Sleep -Seconds 3
 
-$dlg = [StrizhSmoke]::FindWindow("StrizhSettings", $null)
+$dlg = [StrizhSmoke]::FindInProcess($pid32, "StrizhSettings")
 $visible = ($dlg -ne [IntPtr]::Zero) -and [StrizhSmoke]::IsWindowVisible($dlg)
 
 $responds = $false
