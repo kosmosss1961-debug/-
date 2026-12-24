@@ -538,6 +538,9 @@ fn create_dialog(
     param: *mut c_void,
 ) -> Option<HWND> {
     unsafe {
+        // Диалог не должен быть выше рабочего экрана (ноутбуки 768px).
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        let h = height.min(screen_h.saturating_sub(80)).max(480);
         let hwnd = CreateWindowExW(
             Default::default(),
             class,
@@ -546,7 +549,7 @@ fn create_dialog(
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             width,
-            height,
+            h,
             Some(owner),
             None,
             None,
@@ -554,6 +557,10 @@ fn create_dialog(
         )
         .ok()?;
         center_on(owner, hwnd);
+        // Показываем диалог: без этого окно оставалось скрытым, владелец
+        // был заблокирован (EnableWindow(false)) — приложение «не отвечало».
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
         Some(hwnd)
     }
 }
