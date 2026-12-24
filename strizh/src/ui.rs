@@ -253,7 +253,7 @@ fn ui_font() -> HGDIOBJ {
     }
     let ptr = unsafe {
         let mut lf = LOGFONTW {
-            lfHeight: -16, // ~12.75 pt вместо системных -11 (~8.25 pt)
+            lfHeight: -14, // ~10.5 pt вместо системных -11 (~8.25 pt)
             lfWeight: 400, // FW_NORMAL
             lfCharSet: FONT_CHARSET(1), // DEFAULT_CHARSET
             lfQuality: FONT_QUALITY(4), // CLEARTYPE_QUALITY
@@ -905,10 +905,13 @@ impl App {
         let tabs_h = if fs { 0 } else { 26 };
         let find_h = if self.find_visible { 32 } else { 0 };
         let status_h = if fs { 0 } else { 22 };
+        // Простой режим: панель чуть выше под крупный шрифт.
+        let simple = self.settings.complexity == ComplexityMode::Simple;
+        let (btn_h, btn_y) = if simple { (26, 4) } else { (24, 5) };
 
         let mut x = 6;
         for (_, bh) in &self.toolbar_left {
-            move_to(*bh, x, 5, 26, 24);
+            move_to(*bh, x, btn_y, 26, btn_h);
             x += 28;
         }
 
@@ -920,12 +923,12 @@ impl App {
                 _ => 26,
             };
             xr -= bw;
-            move_to(*bh, xr, 5, bw, 24);
+            move_to(*bh, xr, btn_y, bw, btn_h);
             xr -= 2;
         }
 
         let addr_w = (xr - x - 6).max(80);
-        move_to(self.addr, x + 2, 5, addr_w, 24);
+        move_to(self.addr, x + 2, btn_y, addr_w, btn_h);
 
         let mut tr = w - 6;
         for (_, bh) in self.tab_row_btns.iter().rev() {
