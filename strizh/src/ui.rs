@@ -245,7 +245,7 @@ fn ui_font() -> HGDIOBJ {
     static CUSTOM: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     let large = settings::global().read().map(|s| s.ui_large).unwrap_or(false);
     if !large {
-        return GetStockObject(DEFAULT_GUI_FONT);
+        return unsafe { GetStockObject(DEFAULT_GUI_FONT) };
     }
     let cached = CUSTOM.load(std::sync::atomic::Ordering::Relaxed);
     if cached != 0 {
@@ -270,7 +270,7 @@ fn ui_font() -> HGDIOBJ {
         }
     };
     if ptr == 0 {
-        return GetStockObject(DEFAULT_GUI_FONT);
+        return unsafe { GetStockObject(DEFAULT_GUI_FONT) };
     }
     CUSTOM.store(ptr, std::sync::atomic::Ordering::Relaxed);
     HGDIOBJ(ptr as *mut std::ffi::c_void)
@@ -1702,7 +1702,7 @@ impl App {
                 let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                 let _ = GetWindowRect(self.hwnd, &mut rc);
                 self.saved_rect = rc;
-                self.saved_menu = GetMenu(self.hwnd);
+                self.saved_menu = Some(GetMenu(self.hwnd));
                 let _ = SetMenu(self.hwnd, None);
                 let _ = DrawMenuBar(self.hwnd);
                 // Скрыть все элементы оболочки (find-панель управляется отдельно).
@@ -1736,7 +1736,7 @@ impl App {
                 let sh = GetSystemMetrics(SM_CYSCREEN);
                 let _ = SetWindowPos(
                     self.hwnd,
-                    HWND_TOP,
+                    Some(HWND_TOP),
                     0,
                     0,
                     sw,
@@ -1779,7 +1779,7 @@ impl App {
                 let r = self.saved_rect;
                 let _ = SetWindowPos(
                     self.hwnd,
-                    HWND_TOP,
+                    Some(HWND_TOP),
                     r.left,
                     r.top,
                     r.right - r.left,
