@@ -20,12 +20,16 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DeleteObject, GetStockObject, GetSysColorBrush,
-    FONT_CHARSET, FONT_QUALITY, LOGFONTW, SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE,
-    DEFAULT_GUI_FONT, HBRUSH, HGDIOBJ, HDC, TRANSPARENT,
+    BeginPaint, CreateFontIndirectW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
+    EndPaint, FillRect, GetStockObject, GetSysColorBrush, InvalidateRect, LineTo, MoveToEx,
+    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE,
+    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DEFAULT_GUI_FONT, FONT_CHARSET,
+    FONT_QUALITY, HBRUSH, HGDIOBJ, HDC, LOGFONTW, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -36,7 +40,8 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 use windows::Win32::UI::Controls::{
     EM_SETSEL, BST_CHECKED, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL,
-    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
+    TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_GETITEMW, TCM_INSERTITEMW, TCM_SETCURSEL,
+    TCN_SELCHANGE,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -98,6 +103,20 @@ const CMD_MODE_SIMPLE: u16 = 43; // простой режим интерфейс
 const CMD_MODE_NORMAL: u16 = 44; // обычный режим интерфейса
 const CMD_MODE_ADVANCED: u16 = 45; // продвинутый режим интерфейса
 const CMD_FULLSCREEN: u16 = 46; // полноэкранный режим (F11)
+const CMD_MODERN_CHROME: u16 = 47; // современный тёмный вид оболочки
+const CMD_BOOKMARK_BAR: u16 = 48; // полоса закладок под вкладками
+const CMD_BM_OPEN: u16 = 600; // полоса закладок: открыть (600+i)
+const CMD_BM_DELETE: u16 = 700; // полоса закладок: удалить (700+i)
+
+// Палитра современной тёмной оболочки (COLORREF = 0x00BBGGRR).
+const COL_CHROME: COLORREF = COLORREF(0x0029_2F22); // #222F29 — фон панелей
+const COL_OMNIBOX: COLORREF = COLORREF(0x0017_1B13); // #131B17 — адресная строка
+const COL_BORDER: COLORREF = COLORREF(0x0049_543E); // #3E5449 — рамка без фокуса
+const COL_TEXT: COLORREF = COLORREF(0x00DC_E7E1); // #DCE7E1 — основной текст
+const COL_TEXT_DIM: COLORREF = COLORREF(0x009D_B3A8); // #9DB3A8 — приглушённый
+const COL_TAB_ACTIVE: COLORREF = COLORREF(0x002E_413A); // #2E413A — активная вкладка
+const COL_BTN_HOVER: COLORREF = COLORREF(0x002A_3B34); // #2A3B34 — наведение
+const COL_BTN_PRESS: COLORREF = COLORREF(0x003A_5147); // #3A5147 — нажатие
 const CMD_ZOOM_LABEL: u16 = 199; // надпись масштаба (никогда не диспетчеризуется)
 
 // Идентификаторы элементов главного окна (>= 200)
@@ -143,13 +162,14 @@ struct ThemePreset {
     accent: &'static str,
     page_bg: &'static str,
 }
-const THEME_PRESETS: [ThemePreset; 6] = [
+const THEME_PRESETS: [ThemePreset; 7] = [
     ThemePreset { name: "Системная", theme: ThemeMode::System, accent: "#2f6fed", page_bg: "" },
     ThemePreset { name: "Светлая", theme: ThemeMode::Light, accent: "#2f6fed", page_bg: "" },
     ThemePreset { name: "Тёмная", theme: ThemeMode::Dark, accent: "#2f6fed", page_bg: "" },
     ThemePreset { name: "Сепия", theme: ThemeMode::Light, accent: "#8a6d3b", page_bg: "#f4ead6" },
     ThemePreset { name: "Ночь", theme: ThemeMode::Dark, accent: "#7c5cff", page_bg: "#12121a" },
     ThemePreset { name: "Терминал", theme: ThemeMode::Dark, accent: "#22c55e", page_bg: "#0b120e" },
+    ThemePreset { name: "Современная", theme: ThemeMode::Dark, accent: "#3ecf8e", page_bg: "#0f1613" },
 ];
 const ID_SET_THEME: u16 = 406;
 const ID_SET_DARKPAGE: u16 = 408;
@@ -732,6 +752,16 @@ struct App {
     spinner_frame: usize,
     /// Зашифрованный контейнер паролей (общий с диалогом «Пароли…»).
     passwords: Rc<RefCell<PasswordStore>>,
+    /// Кисти современной тёмной оболочки.
+    chrome_brush: HBRUSH,
+    omnibox_brush: HBRUSH,
+    tab_brush: HBRUSH,
+    /// Прямоугольник «пилюли» адресной строки (рисует главное окно в WM_PAINT).
+    addr_pill: RECT,
+    /// Фокус в адресной строке (акцентная рамка пилюли).
+    addr_focused: bool,
+    /// Кнопки полосы закладок: (команда, url, hwnd, ширина).
+    bookmark_btns: Vec<(u16, String, HWND, i32)>,
 }
 
 unsafe fn app_mut(hwnd: HWND) -> Option<&'static mut App> {
@@ -847,6 +877,19 @@ fn build_menu() -> windows::core::Result<HMENU> {
             w!("Полноэкранный режим\tF11"),
         )?;
         AppendMenuW(view, MF_SEPARATOR, 0, w!(""))?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_MODERN_CHROME as usize,
+            w!("Современный тёмный вид"),
+        )?;
+        AppendMenuW(
+            view,
+            MF_STRING,
+            CMD_BOOKMARK_BAR as usize,
+            w!("Полоса закладок"),
+        )?;
+        AppendMenuW(view, MF_SEPARATOR, 0, w!(""))?;
         let mode_menu = CreateMenu()?;
         AppendMenuW(
             mode_menu,
@@ -902,7 +945,7 @@ fn build_menu() -> windows::core::Result<HMENU> {
 impl App {
     // --- разметка ----------------------------------------------------------
 
-    fn layout(&self) {
+    fn layout(&mut self) {
         let r = client_rect(self.hwnd);
         let w = r.right;
         let h = r.bottom;
@@ -935,7 +978,20 @@ impl App {
         }
 
         let addr_w = (xr - x - 6).max(80);
-        move_to(self.addr, x + 2, btn_y, addr_w, btn_h);
+        if self.settings.modern_chrome {
+            // Скруглённая «пилюля»: рамку рисует главное окно (WM_PAINT),
+            // поле ввода вставлено внутрь с отступом.
+            self.addr_pill = RECT {
+                left: x + 2,
+                top: btn_y - 4,
+                right: x + 2 + addr_w,
+                bottom: btn_y + btn_h + 4,
+            };
+            move_to(self.addr, x + 8, btn_y - 1, addr_w - 12, btn_h + 2);
+        } else {
+            self.addr_pill = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            move_to(self.addr, x + 2, btn_y, addr_w, btn_h);
+        }
 
         let mut tr = w - 6;
         for (_, bh) in self.tab_row_btns.iter().rev() {
@@ -945,7 +1001,27 @@ impl App {
         }
         move_to(self.tabs, 4, row1 + 2, (tr - 8).max(120), tabs_h);
 
-        let fy = row1 + tabs_h + 4;
+        // Полоса закладок — под строкой вкладок (скрыта в полноэкранном режиме).
+        let bm_h = if self.bookmark_visible() && !self.bookmark_btns.is_empty() {
+            24
+        } else {
+            0
+        };
+        if bm_h > 0 {
+            let mut bx = 6;
+            for (_, _, bh, bw) in &self.bookmark_btns {
+                move_to(*bh, bx, row1 + tabs_h + 3, *bw, 19);
+                bx += *bw + 4;
+            }
+        }
+        for (_, _, bh, _) in &self.bookmark_btns {
+            let vis = bm_h > 0;
+            unsafe {
+                let _ = ShowWindow(*bh, if vis { SW_SHOW } else { SW_HIDE });
+            }
+        }
+
+        let fy = row1 + tabs_h + bm_h + 4;
         if self.find_controls.len() == 5 {
             move_to(self.find_controls[0], 6, fy, (w - 260).max(120), 24);
             move_to(self.find_controls[1], w - 250, fy, 76, 24);
@@ -956,7 +1032,7 @@ impl App {
 
         move_to(self.status, 0, h - status_h, w, status_h);
 
-        let vy = row1 + tabs_h + find_h;
+        let vy = row1 + tabs_h + bm_h + find_h;
         move_to(self.viewport, 0, vy, w, (h - status_h - vy).max(50));
         self.browser.relayout();
     }
@@ -999,7 +1075,7 @@ impl App {
                 w!("BUTTON"),
                 cmd,
                 text,
-                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 Default::default(),
                 0,
                 0,
@@ -1007,6 +1083,9 @@ impl App {
                 24,
                 true,
             );
+            unsafe {
+                let _ = SetWindowSubclass(h, Some(flat_btn_subclass), 1, app.hwnd.0 as usize);
+            }
             if left {
                 app.toolbar_left.push((cmd, h));
             } else {
@@ -1118,6 +1197,7 @@ impl App {
             if let Some(idx) = self.browser.tab_index(self.browser.active) {
                 SendMessageW(self.tabs, TCM_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
             }
+            let _ = InvalidateRect(self.tabs, None, true);
         }
     }
 
@@ -1206,6 +1286,10 @@ impl App {
             }
             let fs_flag = if self.fullscreen { MF_CHECKED.0 } else { 0 };
             CheckMenuItem(menu, CMD_FULLSCREEN as u32, MF_BYCOMMAND.0 | fs_flag);
+            let mc = if self.settings.modern_chrome { MF_CHECKED.0 } else { 0 };
+            CheckMenuItem(menu, CMD_MODERN_CHROME as u32, MF_BYCOMMAND.0 | mc);
+            let bb = if self.settings.bookmarks_bar { MF_CHECKED.0 } else { 0 };
+            CheckMenuItem(menu, CMD_BOOKMARK_BAR as u32, MF_BYCOMMAND.0 | bb);
         }
     }
 
@@ -1299,6 +1383,7 @@ impl App {
                 if let Some(url) = show_bookmarks_dialog(self.hwnd, self.store.clone()) {
                     self.navigate(&url);
                 }
+                self.rebuild_bookmark_bar();
             }
             CMD_HISTORY => {
                 if let Some(url) = show_history_dialog(self.hwnd, self.store.clone()) {
@@ -1331,6 +1416,38 @@ impl App {
             CMD_NEW_WINDOW => spawn_self(&[]),
             CMD_INCOGNITO => spawn_self(&["--incognito"]),
             CMD_FULLSCREEN => self.toggle_fullscreen(),
+            CMD_MODERN_CHROME => {
+                self.settings.modern_chrome = !self.settings.modern_chrome;
+                self.persist_settings();
+                self.sync_menu_checks();
+                self.layout();
+                unsafe {
+                    let _ = RedrawWindow(
+                        self.hwnd,
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                    );
+                }
+                self.status_hint = Some(if self.settings.modern_chrome {
+                    "Современный тёмный вид включён".into()
+                } else {
+                    "Классический вид включён".into()
+                });
+                self.update_status();
+            }
+            CMD_BOOKMARK_BAR => {
+                self.settings.bookmarks_bar = !self.settings.bookmarks_bar;
+                self.persist_settings();
+                self.sync_menu_checks();
+                self.rebuild_bookmark_bar();
+                self.status_hint = Some(if self.settings.bookmarks_bar {
+                    "Полоса закладок включена".into()
+                } else {
+                    "Полоса закладок скрыта".into()
+                });
+                self.update_status();
+            }
             CMD_MODE_SIMPLE => self.set_complexity(ComplexityMode::Simple),
             CMD_MODE_NORMAL => self.set_complexity(ComplexityMode::Normal),
             CMD_MODE_ADVANCED => self.set_complexity(ComplexityMode::Advanced),
@@ -1520,6 +1637,74 @@ impl App {
         }
     }
 
+    /// Полоса закладок видима (включена настройкой и не в полноэкранном режиме).
+    fn bookmark_visible(&self) -> bool {
+        self.settings.bookmarks_bar && !self.fullscreen
+    }
+
+    /// Пересобирает кнопки полосы закладок из базы.
+    fn rebuild_bookmark_bar(&mut self) {
+        for (_, _, bh, _) in self.bookmark_btns.drain(..) {
+            unsafe {
+                let _ = DestroyWindow(bh);
+            }
+        }
+        if !self.settings.bookmarks_bar {
+            self.layout();
+            return;
+        }
+        let entries = self.store.borrow().list_bookmarks().unwrap_or_default();
+        for (i, b) in entries.iter().take(12).enumerate() {
+            let title = if b.title.trim().is_empty() {
+                b.url.clone()
+            } else {
+                b.title.clone()
+            };
+            let short: String = title.chars().take(16).collect();
+            let w = (short.chars().count() * 8 + 24).clamp(72, 150) as i32;
+            let cmd = CMD_BM_OPEN + i as u16;
+            let h = ctrl(
+                self.hwnd,
+                w!("BUTTON"),
+                cmd,
+                &short,
+                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                Default::default(),
+                0,
+                0,
+                w,
+                19,
+                false,
+            );
+            unsafe {
+                let _ = SetWindowSubclass(h, Some(flat_btn_subclass), 1, self.hwnd.0 as usize);
+            }
+            self.bookmark_btns.push((cmd, b.url.clone(), h, w));
+        }
+        self.layout();
+    }
+
+    /// Действия кнопок полосы закладок: открыть (600+i) / удалить (700+i).
+    fn bookmark_bar_action(&mut self, id: u16) {
+        if id >= CMD_BM_DELETE {
+            let idx = (id - CMD_BM_DELETE) as usize;
+            let entries = self.store.borrow().list_bookmarks().unwrap_or_default();
+            if let Some(b) = entries.get(idx) {
+                let url = b.url.clone();
+                let _ = self.store.borrow().delete_bookmark(b.id);
+                self.status_hint = Some(format!("Закладка удалена: {url}"));
+            }
+            self.rebuild_bookmark_bar();
+        } else {
+            let idx = (id - CMD_BM_OPEN) as usize;
+            if let Some((_, url, _, _)) = self.bookmark_btns.get(idx) {
+                let url = url.clone();
+                self.navigate(&url);
+            }
+        }
+        self.update_status();
+    }
+
     fn add_bookmark(&mut self) {
         let page = self.browser.active_tab().map(|t| (t.source.clone(), t.title.clone()));
         match page {
@@ -1534,6 +1719,7 @@ impl App {
                 self.status_hint = Some("На этой вкладке нет страницы".into());
             }
         }
+        self.rebuild_bookmark_bar();
         self.update_status();
     }
 
@@ -1609,6 +1795,7 @@ impl App {
             .rebuild_from_store(&self.store.borrow());
         self.rebuild_accel();
         self.rebuild_toolbar();
+        self.rebuild_bookmark_bar();
         let accent = parse_accent(&self.settings.accent_color);
         let new_brush = unsafe { CreateSolidBrush(accent) };
         let old = std::mem::replace(&mut self.accent_brush, new_brush);
@@ -2056,7 +2243,11 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u16;
-            if id != 0 && id < 200 {
+            if (CMD_BM_OPEN..CMD_BM_DELETE + 100).contains(&id) {
+                if let Some(app) = app_mut(hwnd) {
+                    app.bookmark_bar_action(id);
+                }
+            } else if id != 0 && id < 200 {
                 if let Some(app) = app_mut(hwnd) {
                     app.dispatch(id);
                 }
@@ -2152,16 +2343,106 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_ERASEBKGND => {
+            if let Some(app) = app_mut(hwnd) {
+                if app.settings.modern_chrome {
+                    unsafe {
+                        let hdc = HDC(wparam.0 as *mut c_void);
+                        let rc = client_rect(hwnd);
+                        let _ = FillRect(hdc, &rc, app.chrome_brush);
+                    }
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_PAINT => {
+            if let Some(app) = app_mut(hwnd) {
+                if app.settings.modern_chrome {
+                    unsafe {
+                        let mut ps = PAINTSTRUCT::default();
+                        let hdc = BeginPaint(hwnd, &mut ps);
+                        let rc = client_rect(hwnd);
+                        let _ = FillRect(hdc, &rc, app.chrome_brush);
+                        // «Пилюля» адресной строки: скруглённая заливка + рамка.
+                        let pill = app.addr_pill;
+                        if pill.right > pill.left {
+                            let focused = app.addr_focused;
+                            let border = if focused { app.accent } else { COL_BORDER };
+                            let pen = CreatePen(PS_SOLID, if focused { 2 } else { 1 }, border);
+                            let old_pen = SelectObject(hdc, pen);
+                            let old_br = SelectObject(hdc, app.omnibox_brush);
+                            let _ = RoundRect(
+                                hdc,
+                                pill.left,
+                                pill.top,
+                                pill.right,
+                                pill.bottom,
+                                16,
+                                16,
+                            );
+                            let _ = SelectObject(hdc, old_br);
+                            let _ = SelectObject(hdc, old_pen);
+                            let _ = DeleteObject(HGDIOBJ(pen.0));
+                        }
+                        let _ = EndPaint(hwnd, &ps);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLOREDIT => {
+            let child = HWND(lparam.0 as *mut c_void);
+            if let Some(app) = app_mut(hwnd) {
+                if app.settings.modern_chrome && (child == app.addr || child == app.find_edit) {
+                    unsafe {
+                        let hdc = HDC(wparam.0 as *mut c_void);
+                        let _ = SetBkColor(hdc, COL_OMNIBOX);
+                        let _ = SetTextColor(hdc, COL_TEXT);
+                    }
+                    return LRESULT(app.omnibox_brush.0 as isize);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DRAWITEM => {
+            let di = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            if di.CtlType == ODT_BUTTON {
+                if let Some(app) = app_mut(hwnd) {
+                    unsafe {
+                        draw_flat_button(app, di);
+                    }
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CTLCOLORSTATIC => {
             let child = HWND(lparam.0 as *mut c_void);
             let id = GetDlgCtrlID(child);
             if id == IDC_STATUS as i32 {
                 if let Some(app) = app_mut(hwnd) {
                     let hdc = HDC(wparam.0 as *mut c_void);
+                    if app.settings.modern_chrome {
+                        let _ = SetBkColor(hdc, COL_CHROME);
+                        let _ = SetTextColor(hdc, COL_TEXT_DIM);
+                        let _ = SetBkMode(hdc, TRANSPARENT);
+                        return LRESULT(app.chrome_brush.0 as isize);
+                    }
                     let _ = SetBkColor(hdc, app.accent);
                     let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
                     let _ = SetBkMode(hdc, TRANSPARENT);
                     return LRESULT(app.accent_brush.0 as isize);
+                }
+            } else if let Some(app) = app_mut(hwnd) {
+                if app.settings.modern_chrome {
+                    // Надписи оболочки (масштаб и др.) на тёмном фоне.
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    let _ = SetBkColor(hdc, COL_CHROME);
+                    let _ = SetTextColor(hdc, COL_TEXT);
+                    let _ = SetBkMode(hdc, TRANSPARENT);
+                    return LRESULT(app.chrome_brush.0 as isize);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2191,6 +2472,9 @@ unsafe extern "system" fn main_wnd_proc(
                     hotkeys::free_accel_table(a);
                 }
                 let _ = DeleteObject(HGDIOBJ(app.accent_brush.0));
+                let _ = DeleteObject(HGDIOBJ(app.chrome_brush.0));
+                let _ = DeleteObject(HGDIOBJ(app.omnibox_brush.0));
+                let _ = DeleteObject(HGDIOBJ(app.tab_brush.0));
                 drop(app);
             }
             PostQuitMessage(0);
@@ -2227,7 +2511,225 @@ unsafe extern "system" fn addr_subclass(
         }
         return LRESULT(0);
     }
+    if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
+        if let Some(app) = app_mut(HWND(refdata as *mut c_void)) {
+            app.addr_focused = msg == WM_SETFOCUS;
+            unsafe {
+                let _ = InvalidateRect(app.hwnd, None, false);
+            }
+        }
+    }
     DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/// Отрисовка полосы вкладок в современном тёмном стиле (активная вкладка —
+/// скруглённый «пилюль» с акцентным подчёркиванием).
+unsafe extern "system" fn tabs_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    refdata: usize,
+) -> LRESULT {
+    if msg == WM_PAINT {
+        let main = HWND(refdata as *mut c_void);
+        let modern = app_mut(main).map(|a| a.settings.modern_chrome).unwrap_or(false);
+        if modern {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let rc = client_rect(hwnd);
+            if let Some(a) = app_mut(main) {
+                let _ = FillRect(hdc, &rc, a.chrome_brush);
+            }
+            let count = SendMessageW(hwnd, TCM_GETITEMCOUNT, None, None).0 as i32;
+            let sel = SendMessageW(hwnd, TCM_GETCURSEL, None, None).0 as i32;
+            let old_font = SelectObject(hdc, ui_font());
+            let mut buf = vec![0u16; 256];
+            for i in 0..count {
+                let mut rc_i = RECT::default();
+                SendMessageW(
+                    hwnd,
+                    TCM_GETITEMRECT,
+                    Some(WPARAM(i as usize)),
+                    Some(LPARAM(&mut rc_i as *mut RECT as isize)),
+                );
+                if rc_i.right <= rc_i.left {
+                    continue;
+                }
+                let active = i == sel;
+                if active {
+                    if let Some(a) = app_mut(main) {
+                        let old_br = SelectObject(hdc, a.tab_brush);
+                        let _ = RoundRect(
+                            hdc,
+                            rc_i.left + 2,
+                            rc_i.top,
+                            rc_i.right - 4,
+                            rc_i.bottom + 2,
+                            10,
+                            10,
+                        );
+                        let _ = SelectObject(hdc, old_br);
+                        let pen = CreatePen(PS_SOLID, 3, a.accent);
+                        let old_pen = SelectObject(hdc, pen);
+                        let _ = MoveToEx(hdc, rc_i.left + 10, rc_i.bottom - 2, None);
+                        let _ = LineTo(hdc, rc_i.right - 12, rc_i.bottom - 2);
+                        let _ = SelectObject(hdc, old_pen);
+                        let _ = DeleteObject(HGDIOBJ(pen.0));
+                    }
+                }
+                let mut item = TCITEMW {
+                    mask: TCIF_TEXT,
+                    pszText: PWSTR(buf.as_mut_ptr()),
+                    cchTextMax: buf.len() as i32,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    hwnd,
+                    TCM_GETITEMW,
+                    Some(WPARAM(i as usize)),
+                    Some(LPARAM(&mut item as *mut TCITEMW as isize)),
+                );
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+                let text = &buf[..len];
+                if !text.is_empty() {
+                    let _ = SetBkMode(hdc, TRANSPARENT);
+                    let _ = SetTextColor(hdc, if active { COL_TEXT } else { COL_TEXT_DIM });
+                    let _ = DrawTextW(
+                        hdc,
+                        PWSTR(text.as_ptr() as *mut u16),
+                        -1,
+                        &mut rc_i,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+            }
+            let _ = SelectObject(hdc, old_font);
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/// Плоские кнопки оболочки: прозрачный фон, подсветка при наведении,
+/// контекстное меню для полосы закладок.
+unsafe extern "system" fn flat_btn_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    refdata: usize,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        WM_MOUSELEAVE => {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        WM_RBUTTONUP => {
+            // Полоса закладок: правый клик — «Открыть» / «Удалить».
+            let id = GetDlgCtrlID(hwnd) as u16;
+            if (CMD_BM_OPEN..CMD_BM_OPEN + 100).contains(&id) {
+                let main = HWND(refdata as *mut c_void);
+                let idx = (id - CMD_BM_OPEN) as usize;
+                if let Ok(menu) = CreatePopupMenu() {
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        (CMD_BM_OPEN + idx as u16) as usize,
+                        w!("Открыть"),
+                    );
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        (CMD_BM_DELETE + idx as u16) as usize,
+                        w!("Удалить закладку"),
+                    );
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let cmd = TrackPopupMenu(
+                        menu,
+                        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                        pt.x,
+                        pt.y,
+                        0,
+                        main,
+                        None,
+                    );
+                    let _ = DestroyMenu(menu);
+                    if cmd != 0 {
+                        let _ = SendMessageW(main, WM_COMMAND, WPARAM(cmd as usize), LPARAM(0));
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/// Отрисовка owner-draw кнопки оболочки (WM_DRAWITEM).
+unsafe fn draw_flat_button(app: &App, di: &DRAWITEMSTRUCT) {
+    let hdc = di.hDC;
+    let selected = di.itemState & ODS_SELECTED != 0;
+    let disabled = di.itemState & ODS_DISABLED != 0;
+    let hovered = GetWindowLongPtrW(di.hwndItem, GWLP_USERDATA) != 0;
+    let modern = app.settings.modern_chrome;
+    let (bg, fg) = if !modern {
+        if disabled {
+            (COLORREF(0x00E0_E0E0), COLORREF(0x0080_8080))
+        } else if selected {
+            (COLORREF(0x00D0_D0D0), COLORREF(0x0020_2020))
+        } else if hovered {
+            (COLORREF(0x00E8_E8E8), COLORREF(0x0020_2020))
+        } else {
+            (COLORREF(0x00EF_EFEF), COLORREF(0x0020_2020))
+        }
+    } else if disabled {
+        (COL_CHROME, COL_TEXT_DIM)
+    } else if selected {
+        (COL_BTN_PRESS, COL_TEXT)
+    } else if hovered {
+        (COL_BTN_HOVER, COL_TEXT)
+    } else {
+        (COL_CHROME, COL_TEXT)
+    };
+    let br = CreateSolidBrush(bg);
+    let _ = FillRect(hdc, &di.rcItem, br);
+    let _ = DeleteObject(HGDIOBJ(br.0));
+    let mut text: Vec<u16> = get_text(di.hwndItem)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut rc = di.rcItem;
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, fg);
+    let old = SelectObject(hdc, ui_font());
+    let _ = DrawTextW(
+        hdc,
+        PWSTR(text.as_mut_ptr()),
+        -1,
+        &mut rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let _ = SelectObject(hdc, old);
 }
 
 unsafe extern "system" fn find_subclass(
@@ -4472,7 +4974,7 @@ pub fn run(incognito: bool) -> Result<(), String> {
             Default::default(),
             w!("StrizhMain"),
             &window_title,
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1280,
@@ -4493,7 +4995,7 @@ pub fn run(incognito: bool) -> Result<(), String> {
         IDC_ADDR,
         "",
         WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        WS_EX_CLIENTEDGE,
+        Default::default(),
         0,
         0,
         200,
@@ -4557,7 +5059,7 @@ pub fn run(incognito: bool) -> Result<(), String> {
         w!("BUTTON"),
         CMD_FIND_NEXT,
         "Найти",
-        WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
         Default::default(),
         0,
         0,
@@ -4570,7 +5072,7 @@ pub fn run(incognito: bool) -> Result<(), String> {
         w!("BUTTON"),
         CMD_FIND_PREV,
         "←",
-        WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
         Default::default(),
         0,
         0,
@@ -4583,7 +5085,7 @@ pub fn run(incognito: bool) -> Result<(), String> {
         w!("BUTTON"),
         CMD_FIND_NEXT,
         "→",
-        WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
         Default::default(),
         0,
         0,
@@ -4596,7 +5098,7 @@ pub fn run(incognito: bool) -> Result<(), String> {
         w!("BUTTON"),
         CMD_FIND_CLOSE,
         "✕",
-        WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
         Default::default(),
         0,
         0,
@@ -4608,6 +5110,10 @@ pub fn run(incognito: bool) -> Result<(), String> {
     unsafe {
         let _ = SetWindowSubclass(addr, Some(addr_subclass), 1, hwnd.0 as usize);
         let _ = SetWindowSubclass(find_edit, Some(find_subclass), 2, hwnd.0 as usize);
+        let _ = SetWindowSubclass(tabs, Some(tabs_subclass), 3, hwnd.0 as usize);
+        for h in [find_go, find_prev, find_next, find_close] {
+            let _ = SetWindowSubclass(h, Some(flat_btn_subclass), 1, hwnd.0 as usize);
+        }
     }
 
     let menu = build_menu().map_err(|e| e.to_string())?;
@@ -4667,6 +5173,12 @@ pub fn run(incognito: bool) -> Result<(), String> {
         data_path: db_path.clone(),
         spinner_frame: 0,
         passwords: Rc::new(RefCell::new(PasswordStore::open_default())),
+        chrome_brush: unsafe { CreateSolidBrush(COL_CHROME) },
+        omnibox_brush: unsafe { CreateSolidBrush(COL_OMNIBOX) },
+        tab_brush: unsafe { CreateSolidBrush(COL_TAB_ACTIVE) },
+        addr_pill: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        addr_focused: false,
+        bookmark_btns: Vec::new(),
     });
 
     app.browser.set_adblock_enabled(app.settings.adblock_enabled);
@@ -4679,6 +5191,7 @@ pub fn run(incognito: bool) -> Result<(), String> {
         .rebuild_from_store(&app.store.borrow());
     app.rebuild_accel();
     app.rebuild_toolbar();
+    app.rebuild_bookmark_bar();
     app.apply_theme();
     app.update_timer();
     app.sync_menu_checks();

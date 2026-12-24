@@ -137,6 +137,10 @@ pub struct Settings {
     pub restore_tabs: bool,
     /// Режим интерфейса (простой/обычный/продвинутый).
     pub complexity: ComplexityMode,
+    /// Современный тёмный вид оболочки (панели, адресная строка, вкладки).
+    pub modern_chrome: bool,
+    /// Полоса закладок под строкой вкладок.
+    pub bookmarks_bar: bool,
 }
 
 impl Default for Settings {
@@ -146,7 +150,7 @@ impl Default for Settings {
             home_page: "https://duckduckgo.com".to_string(),
             search_template: "https://duckduckgo.com/?q={q}".to_string(),
             theme: ThemeMode::System,
-            accent_color: "#2f6fed".to_string(),
+            accent_color: "#3ecf8e".to_string(),
             dark_mode: DarkMode::System,
             adblock_enabled: true,
             hardware_acceleration: true,
@@ -168,6 +172,8 @@ impl Default for Settings {
             ui_large: false,
             restore_tabs: false,
             complexity: ComplexityMode::Normal,
+            modern_chrome: true,
+            bookmarks_bar: true,
         }
     }
 }
