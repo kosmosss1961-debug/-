@@ -5,26 +5,56 @@ param([Parameter(Mandatory=$true)][int]$ProcessId)
 
 Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 public class StrizhSmoke {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     public static extern IntPtr FindWindow(string cls, string title);
     [DllImport("user32.dll")]
-    public static extern bool IsWindowVisible(IntPtr h);
+    public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")]
     public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")]
     public static extern IntPtr PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr h, StringBuilder s, int max);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr h, StringBuilder s, int max);
+
+    public static List<string> ListWindows(uint wantPid) {
+        var result = new List<string>();
+        EnumWindows((h, l) => {
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            if (pid == wantPid) {
+                var cls = new StringBuilder(256);
+                GetClassName(h, cls, 256);
+                var txt = new StringBuilder(512);
+                GetWindowText(h, txt, 512);
+                result.Add(h + " cls=" + cls + " vis=" + IsWindowVisible(h) + " title=" + txt);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return result;
+    }
 }
 "@
 
-$r = [IntPtr]::Zero
 $main = [StrizhSmoke]::FindWindow("StrizhMain", $null)
 if ($main -eq [IntPtr]::Zero) {
     Write-Output "main_window=not_found"
+    [uint32]$pid32 = $ProcessId
+    foreach ($line in [StrizhSmoke]::ListWindows($pid32)) { Write-Output "win: $line" }
     exit 1
 }
 
+$r = [IntPtr]::Zero
 # WM_COMMAND / CMD_SETTINGS = 18 (синхронно уходит в dispatch -> run_modal)
 [void][StrizhSmoke]::SendMessageTimeout($main, 0x0111, [IntPtr]18, [IntPtr]::Zero, 2, 3000, [ref]$r)
 Start-Sleep -Seconds 3
