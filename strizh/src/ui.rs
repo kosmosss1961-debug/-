@@ -1051,7 +1051,7 @@ impl App {
         // В полноэкранном режиме (F11) оболочка скрыта — страница на весь клиент.
         let fs = self.fullscreen;
         let row1 = if fs { 0 } else { 34 };
-        let tabs_h = if fs {
+        let tabs_h: i32 = if fs {
             0
         } else if self.settings.compact_tabs {
             20
@@ -5880,9 +5880,6 @@ pub fn run(incognito: bool) -> Result<(), String> {
         addr_pill: RECT { left: 0, top: 0, right: 0, bottom: 0 },
         addr_focused: false,
         bookmark_btns: Vec::new(),
-        sidebar: null_hwnd(),
-        suggest: null_hwnd(),
-        suggest_items: Vec::new(),
     });
 
     app.browser.set_adblock_enabled(app.settings.adblock_enabled);
