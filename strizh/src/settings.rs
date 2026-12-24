@@ -21,6 +21,19 @@ pub enum DarkMode {
     Always,
 }
 
+/// Режим интерфейса: простой (новички), обычный, продвинутый.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ComplexityMode {
+    /// Обычный режим — всё включено по умолчанию.
+    #[default]
+    Normal,
+    /// Простой: крупный интерфейс и упрощённая панель инструментов.
+    Simple,
+    /// Продвинутый: + кнопки DevTools и памяти на панели.
+    Advanced,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolbarVisibility {
     pub back: bool,
@@ -122,6 +135,8 @@ pub struct Settings {
     pub ui_large: bool,
     /// Восстанавывать открытые вкладки при следующем запуске.
     pub restore_tabs: bool,
+    /// Режим интерфейса (простой/обычный/продвинутый).
+    pub complexity: ComplexityMode,
 }
 
 impl Default for Settings {
@@ -152,6 +167,7 @@ impl Default for Settings {
             load_extensions: true,
             ui_large: false,
             restore_tabs: false,
+            complexity: ComplexityMode::Normal,
         }
     }
 }
@@ -235,6 +251,7 @@ mod tests {
         assert!(s.load_extensions);
         assert!(!s.ui_large);
         assert!(!s.restore_tabs);
+        assert_eq!(s.complexity, ComplexityMode::Normal);
         // Новые поля переживают полный цикл сериализации.
         let round = Settings::from_json(&s.to_json().unwrap()).unwrap();
         assert_eq!(round, s);

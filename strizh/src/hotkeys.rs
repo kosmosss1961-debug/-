@@ -140,6 +140,8 @@ mod tests {
     #[test]
     fn parses_function_keys_and_oem() {
         assert_eq!(parse("F5").unwrap().vk, 0x74);
+        assert_eq!(parse("F11").unwrap().vk, 0x7A);
+        assert_eq!(parse("F12").unwrap().vk, 0x7B);
         assert_eq!(parse("Ctrl+Plus").unwrap().vk, 0xBB);
         assert_eq!(parse("Ctrl+Minus").unwrap().vk, 0xBD);
         assert_eq!(parse("Ctrl+0").unwrap().vk, '0' as u16);

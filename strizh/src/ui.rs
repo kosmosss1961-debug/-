@@ -51,7 +51,7 @@ use crate::filters;
 use crate::hotkeys;
 use crate::mem;
 use crate::passwords::{ImportSource, PasswordStore};
-use crate::settings::{self, DarkMode, Settings, ThemeMode};
+use crate::settings::{self, ComplexityMode, DarkMode, Settings, ThemeMode};
 use crate::store::{self, Bookmark, DownloadEntry, FilterList, HistoryEntry, Store};
 use crate::url_util::{self, NavigationTarget};
 use crate::webview::{download_target, AppEventSink, Browser, TabEvent, TabId};
@@ -94,6 +94,10 @@ const CMD_TAB_1: u16 = 33; // Ctrl+1…Ctrl+8 — прямой переход к
 const CMD_TAB_8: u16 = 40;
 const CMD_NEW_WINDOW: u16 = 41; // новое окно (Ctrl+N)
 const CMD_INCOGNITO: u16 = 42; // новое окно в режиме инкогнито (Ctrl+Shift+N)
+const CMD_MODE_SIMPLE: u16 = 43; // простой режим интерфейса
+const CMD_MODE_NORMAL: u16 = 44; // обычный режим интерфейса
+const CMD_MODE_ADVANCED: u16 = 45; // продвинутый режим интерфейса
+const CMD_FULLSCREEN: u16 = 46; // полноэкранный режим (F11)
 const CMD_ZOOM_LABEL: u16 = 199; // надпись масштаба (никогда не диспетчеризуется)
 
 // Идентификаторы элементов главного окна (>= 200)
@@ -160,6 +164,7 @@ const ID_SET_EXT: u16 = 422;
 const ID_SET_FOLDER: u16 = 424;
 const ID_SET_UI_LARGE: u16 = 426; // крупный интерфейс
 const ID_SET_RESTORE: u16 = 428; // восстанавливать вкладки при запуске
+const ID_SET_COMPLEXITY: u16 = 429; // combo «Режим интерфейса»
 // v1.2: User-Agent, DevTools, куков, расширения (свободные нечётные 407..415).
 const ID_SET_UA: u16 = 407;
 const ID_SET_DEVTOOLS: u16 = 409;
@@ -233,13 +238,20 @@ fn null_hwnd() -> HWND {
 /// Шрифт интерфейса: системный, либо увеличенный при включённом
 /// «Крупном интерфейсе» (настройка применяется после перезапуска).
 fn ui_font() -> HGDIOBJ {
-    // HGDIOBJ не Send/Sync — в статике храним дескриптор как isize.
-    static F: OnceLock<isize> = OnceLock::new();
-    let ptr = *F.get_or_init(|| unsafe {
-        let large = settings::global().read().map(|s| s.ui_large).unwrap_or(false);
-        if !large {
-            return GetStockObject(DEFAULT_GUI_FONT).0 as isize;
-        }
+    // HGDIOBJ не Send/Sync — дескриптор храним как isize. Кешируется только
+    // созданный нами шрифт: системный (DEFAULT_GUI_FONT) возвращается по
+    // требованию, поэтому переключение «крупного интерфейса» работает
+    // без перезапуска для новых окон и диалогов.
+    static CUSTOM: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    let large = settings::global().read().map(|s| s.ui_large).unwrap_or(false);
+    if !large {
+        return GetStockObject(DEFAULT_GUI_FONT);
+    }
+    let cached = CUSTOM.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return HGDIOBJ(cached as *mut std::ffi::c_void);
+    }
+    let ptr = unsafe {
         let mut lf = LOGFONTW {
             lfHeight: -16, // ~12.75 pt вместо системных -11 (~8.25 pt)
             lfWeight: 400, // FW_NORMAL
@@ -252,11 +264,15 @@ fn ui_font() -> HGDIOBJ {
         lf.lfFaceName[..n].copy_from_slice(&face[..n]);
         let f = CreateFontIndirectW(&lf);
         if f.0.is_null() {
-            GetStockObject(DEFAULT_GUI_FONT).0 as isize
+            0
         } else {
             f.0 as isize
         }
-    });
+    };
+    if ptr == 0 {
+        return GetStockObject(DEFAULT_GUI_FONT);
+    }
+    CUSTOM.store(ptr, std::sync::atomic::Ordering::Relaxed);
     HGDIOBJ(ptr as *mut std::ffi::c_void)
 }
 
@@ -694,6 +710,12 @@ struct App {
     zoom: HashMap<TabId, f64>,
     last_active: HashMap<TabId, Instant>,
     last_history: HashMap<TabId, String>,
+    // Полноэкранный режим (F11): сохранённые стиль/геометрия/меню.
+    fullscreen: bool,
+    saved_style: isize,
+    saved_ex: isize,
+    saved_rect: RECT,
+    saved_menu: Option<HMENU>,
     find_visible: bool,
     status_hint: Option<String>,
     accent: COLORREF,
@@ -738,6 +760,7 @@ fn build_accel(s: &Settings) -> Option<HACCEL> {
         (CMD_NEXT_TAB, "Ctrl+Tab"),
         (CMD_PREV_TAB, "Ctrl+Shift+Tab"),
         (CMD_DEVTOOLS, "F12"),
+        (CMD_FULLSCREEN, "F11"),
     ];
     let mut specs = specs;
     for (i, key) in ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6", "Ctrl+7", "Ctrl+8"]
@@ -813,6 +836,29 @@ fn build_menu() -> windows::core::Result<HMENU> {
         AppendMenuW(
             view,
             MF_STRING,
+            CMD_FULLSCREEN as usize,
+            w!("Полноэкранный режим\tF11"),
+        )?;
+        AppendMenuW(view, MF_SEPARATOR, 0, w!(""))?;
+        let mode_menu = CreateMenu()?;
+        AppendMenuW(
+            mode_menu,
+            MF_STRING,
+            CMD_MODE_SIMPLE as usize,
+            w!("Простой — крупно и просто"),
+        )?;
+        AppendMenuW(mode_menu, MF_STRING, CMD_MODE_NORMAL as usize, w!("Обычный"))?;
+        AppendMenuW(
+            mode_menu,
+            MF_STRING,
+            CMD_MODE_ADVANCED as usize,
+            w!("Продвинутый — с DevTools"),
+        )?;
+        AppendMenuW(view, MF_POPUP, mode_menu.0 as usize, w!("Режим интерфейса"))?;
+        AppendMenuW(view, MF_SEPARATOR, 0, w!(""))?;
+        AppendMenuW(
+            view,
+            MF_STRING,
             CMD_MEMORY as usize,
             w!("Память процессов WebView2…"),
         )?;
@@ -853,10 +899,12 @@ impl App {
         let r = client_rect(self.hwnd);
         let w = r.right;
         let h = r.bottom;
-        let row1 = 34;
-        let tabs_h = 26;
+        // В полноэкранном режиме (F11) оболочка скрыта — страница на весь клиент.
+        let fs = self.fullscreen;
+        let row1 = if fs { 0 } else { 34 };
+        let tabs_h = if fs { 0 } else { 26 };
         let find_h = if self.find_visible { 32 } else { 0 };
-        let status_h = 22;
+        let status_h = if fs { 0 } else { 22 };
 
         let mut x = 6;
         for (_, bh) in &self.toolbar_left {
@@ -926,7 +974,15 @@ impl App {
             self.zoom_label = null_hwnd();
         }
 
-        let v = self.settings.toolbar.clone();
+        let mut v = self.settings.toolbar.clone();
+        if self.settings.complexity == ComplexityMode::Simple {
+            // Простой режим: только базовые кнопки (масштаб, поиск, история,
+            // загрузки — в меню «Файл», масштаб — Ctrl+/-/0).
+            v.downloads = false;
+            v.history = false;
+            v.find = false;
+            v.zoom = false;
+        }
         let mk = |app: &mut Self, cmd: u16, text: &str, left: bool| {
             let h = ctrl(
                 app.hwnd,
@@ -1008,6 +1064,10 @@ impl App {
             if let Some(h) = h {
                 self.tab_row_btns.push((CMD_CLOSE_TAB, h));
             }
+        }
+        if self.settings.complexity == ComplexityMode::Advanced {
+            mk(self, CMD_DEVTOOLS, "</>", false);
+            mk(self, CMD_MEMORY, "RAM", false);
         }
         self.layout();
         self.update_zoom_label();
@@ -1125,6 +1185,17 @@ impl App {
             let a = if adblock_on { MF_CHECKED.0 } else { 0 };
             CheckMenuItem(menu, CMD_TOGGLE_DARK as u32, MF_BYCOMMAND.0 | d);
             CheckMenuItem(menu, CMD_TOGGLE_ADBLOCK as u32, MF_BYCOMMAND.0 | a);
+            let mode_id = match self.settings.complexity {
+                ComplexityMode::Simple => CMD_MODE_SIMPLE,
+                ComplexityMode::Normal => CMD_MODE_NORMAL,
+                ComplexityMode::Advanced => CMD_MODE_ADVANCED,
+            };
+            for id in [CMD_MODE_SIMPLE, CMD_MODE_NORMAL, CMD_MODE_ADVANCED] {
+                let flag = if id == mode_id { MF_CHECKED.0 } else { 0 };
+                CheckMenuItem(menu, id as u32, MF_BYCOMMAND.0 | flag);
+            }
+            let fs_flag = if self.fullscreen { MF_CHECKED.0 } else { 0 };
+            CheckMenuItem(menu, CMD_FULLSCREEN as u32, MF_BYCOMMAND.0 | fs_flag);
         }
     }
 
@@ -1249,6 +1320,10 @@ impl App {
             CMD_TAB_1..=CMD_TAB_8 => self.goto_tab_nth((id - CMD_TAB_1) as usize),
             CMD_NEW_WINDOW => spawn_self(&[]),
             CMD_INCOGNITO => spawn_self(&["--incognito"]),
+            CMD_FULLSCREEN => self.toggle_fullscreen(),
+            CMD_MODE_SIMPLE => self.set_complexity(ComplexityMode::Simple),
+            CMD_MODE_NORMAL => self.set_complexity(ComplexityMode::Normal),
+            CMD_MODE_ADVANCED => self.set_complexity(ComplexityMode::Advanced),
             CMD_MEMORY => self.show_memory(),
             CMD_TOGGLE_DARK => self.toggle_site_dark(),
             CMD_TOGGLE_ADBLOCK => self.toggle_site_adblock(),
@@ -1616,6 +1691,134 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Полноэкранный режим (F11): скрывает панели, окно на весь экран.
+    fn toggle_fullscreen(&mut self) {
+        unsafe {
+            if !self.fullscreen {
+                self.saved_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                self.saved_ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                let _ = GetWindowRect(self.hwnd, &mut rc);
+                self.saved_rect = rc;
+                self.saved_menu = GetMenu(self.hwnd);
+                let _ = SetMenu(self.hwnd, None);
+                let _ = DrawMenuBar(self.hwnd);
+                // Скрыть все элементы оболочки (find-панель управляется отдельно).
+                let hide = |h: HWND| {
+                    if !h.0.is_null() {
+                        let _ = ShowWindow(h, SW_HIDE);
+                    }
+                };
+                hide(self.addr);
+                hide(self.tabs);
+                hide(self.status);
+                if !self.zoom_label.0.is_null() {
+                    hide(self.zoom_label);
+                }
+                for (_, bh) in &self.toolbar_left {
+                    hide(*bh);
+                }
+                for (_, bh) in &self.toolbar_right {
+                    hide(*bh);
+                }
+                for (_, bh) in &self.tab_row_btns {
+                    hide(*bh);
+                }
+                // Окно на весь экран без рамки.
+                SetWindowLongPtrW(
+                    self.hwnd,
+                    GWL_STYLE,
+                    (WS_POPUP.0 | WS_VISIBLE.0) as isize,
+                );
+                let sw = GetSystemMetrics(SM_CXSCREEN);
+                let sh = GetSystemMetrics(SM_CYSCREEN);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    sw,
+                    sh,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+                self.fullscreen = true;
+            } else {
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, self.saved_style);
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.saved_ex);
+                if let Some(m) = self.saved_menu.take() {
+                    let _ = SetMenu(self.hwnd, Some(m));
+                    let _ = DrawMenuBar(self.hwnd);
+                }
+                let show = |h: HWND| {
+                    if !h.0.is_null() {
+                        let _ = ShowWindow(h, SW_SHOWNA);
+                    }
+                };
+                show(self.addr);
+                show(self.tabs);
+                show(self.status);
+                if !self.zoom_label.0.is_null() {
+                    show(self.zoom_label);
+                }
+                for (_, bh) in &self.toolbar_left {
+                    show(*bh);
+                }
+                for (_, bh) in &self.toolbar_right {
+                    show(*bh);
+                }
+                for (_, bh) in &self.tab_row_btns {
+                    show(*bh);
+                }
+                if self.find_visible {
+                    for h in &self.find_controls {
+                        show(*h);
+                    }
+                }
+                let r = self.saved_rect;
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOP,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+                self.fullscreen = false;
+            }
+        }
+        self.layout();
+        self.status_hint = Some(if self.fullscreen {
+            "Полноэкранный режим — F11, чтобы выйти".into()
+        } else {
+            "Обычный режим окна".into()
+        });
+        self.update_status();
+    }
+
+    /// Смена режима интерфейса (простой/обычный/продвинутый).
+    fn set_complexity(&mut self, m: ComplexityMode) {
+        if self.settings.complexity == m {
+            return;
+        }
+        self.settings.complexity = m;
+        if self.settings.complexity == ComplexityMode::Simple {
+            // Простой режим всегда с крупным интерфейсом.
+            self.settings.ui_large = true;
+        }
+        self.apply_settings(self.settings.clone());
+        self.status_hint = Some(match self.settings.complexity {
+            ComplexityMode::Simple => {
+                "Простой режим: крупный интерфейс и упрощённая панель (шрифт обновится в новых окнах и после перезапуска)".into()
+            }
+            ComplexityMode::Normal => "Обычный режим интерфейса".into(),
+            ComplexityMode::Advanced => {
+                "Продвинутый режим: на панели появились DevTools и память".into()
+            }
+        });
+        self.update_status();
     }
 
     /// Сохраняет открытые вкладки для восстановления при следующем запуске.
@@ -2104,6 +2307,7 @@ struct SettingsState {
     list_url: HWND,
     list_hwnd: HWND,
     ua: HWND,
+    complexity: HWND,
     checks: Vec<(u16, HWND)>,
     hotkeys: [HWND; 9],
     lists: Vec<FilterList>,
@@ -2175,6 +2379,24 @@ impl SettingsState {
             22,
             true,
         );
+
+        lbl(530, 70, 96, "Режим:");
+        self.complexity = ctrl(
+            dlg,
+            w!("COMBOBOX"),
+            ID_SET_COMPLEXITY,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            Default::default(),
+            630,
+            68,
+            158,
+            220,
+            true,
+        );
+        combo_add(self.complexity, "Простой");
+        combo_add(self.complexity, "Обычный");
+        combo_add(self.complexity, "Продвинутый");
 
         lbl(16, 70, 220, "Тема окна:");
         self.theme = ctrl(
@@ -2571,6 +2793,14 @@ impl SettingsState {
         });
         combo_select(self.theme, theme_idx);
         combo_select(
+            self.complexity,
+            match s.complexity {
+                ComplexityMode::Simple => 0,
+                ComplexityMode::Normal => 1,
+                ComplexityMode::Advanced => 2,
+            },
+        );
+        combo_select(
             self.darkpage,
             match s.dark_mode {
                 DarkMode::Off => 0,
@@ -2684,6 +2914,11 @@ impl SettingsState {
                 s.accent_color = t;
             }
         }
+        s.complexity = match combo_sel(self.complexity) {
+            Some(0) => ComplexityMode::Simple,
+            Some(2) => ComplexityMode::Advanced,
+            _ => ComplexityMode::Normal,
+        };
         for (id, h) in &self.checks {
             let on = get_check(*h);
             match *id {
@@ -3018,6 +3253,7 @@ fn show_settings_dialog(
         list_url: null_hwnd(),
         list_hwnd: null_hwnd(),
         ua: null_hwnd(),
+        complexity: null_hwnd(),
         checks: Vec::new(),
         hotkeys: [null_hwnd(); 9],
         lists: Vec::new(),
@@ -4411,6 +4647,11 @@ pub fn run(incognito: bool) -> Result<(), String> {
         last_history: HashMap::new(),
         find_visible: false,
         status_hint: None,
+        fullscreen: false,
+        saved_style: 0,
+        saved_ex: 0,
+        saved_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        saved_menu: None,
         accent,
         accent_brush: unsafe { CreateSolidBrush(accent) },
         data_path: db_path.clone(),
