@@ -27,9 +27,10 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_D
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontIndirectW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
     EndPaint, FillRect, GetStockObject, GetSysColorBrush, InvalidateRect, LineTo, MoveToEx,
-    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE,
-    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DEFAULT_GUI_FONT, FONT_CHARSET,
-    FONT_QUALITY, HBRUSH, HGDIOBJ, HDC, LOGFONTW, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, RoundRect, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DEFAULT_GUI_FONT, FONT_CHARSET, FONT_QUALITY, HBRUSH, HGDIOBJ, HDC, LOGFONTW,
+    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -39,14 +40,16 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::{
-    EM_SETSEL, BST_CHECKED, NMHDR, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL,
-    TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_GETITEMW, TCM_INSERTITEMW, TCM_SETCURSEL,
-    TCN_SELCHANGE,
+    EM_SETSEL, BST_CHECKED, DRAWITEMSTRUCT, NMHDR, ODS_DISABLED, ODS_SELECTED, ODT_BUTTON,
+    TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMRECT,
+    TCM_GETITEMW, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -1197,7 +1200,7 @@ impl App {
             if let Some(idx) = self.browser.tab_index(self.browser.active) {
                 SendMessageW(self.tabs, TCM_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
             }
-            let _ = InvalidateRect(self.tabs, None, true);
+            let _ = InvalidateRect(Some(self.tabs), None, true);
         }
     }
 
@@ -1423,7 +1426,7 @@ impl App {
                 self.layout();
                 unsafe {
                     let _ = RedrawWindow(
-                        self.hwnd,
+                        Some(self.hwnd),
                         None,
                         None,
                         RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
@@ -2370,8 +2373,8 @@ unsafe extern "system" fn main_wnd_proc(
                             let focused = app.addr_focused;
                             let border = if focused { app.accent } else { COL_BORDER };
                             let pen = CreatePen(PS_SOLID, if focused { 2 } else { 1 }, border);
-                            let old_pen = SelectObject(hdc, pen);
-                            let old_br = SelectObject(hdc, app.omnibox_brush);
+                            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                            let old_br = SelectObject(hdc, HGDIOBJ(app.omnibox_brush.0));
                             let _ = RoundRect(
                                 hdc,
                                 pill.left,
@@ -2515,7 +2518,7 @@ unsafe extern "system" fn addr_subclass(
         if let Some(app) = app_mut(HWND(refdata as *mut c_void)) {
             app.addr_focused = msg == WM_SETFOCUS;
             unsafe {
-                let _ = InvalidateRect(app.hwnd, None, false);
+                let _ = InvalidateRect(Some(app.hwnd), None, false);
             }
         }
     }
@@ -2560,7 +2563,7 @@ unsafe extern "system" fn tabs_subclass(
                 let active = i == sel;
                 if active {
                     if let Some(a) = app_mut(main) {
-                        let old_br = SelectObject(hdc, a.tab_brush);
+                        let old_br = SelectObject(hdc, HGDIOBJ(a.tab_brush.0));
                         let _ = RoundRect(
                             hdc,
                             rc_i.left + 2,
@@ -2572,7 +2575,7 @@ unsafe extern "system" fn tabs_subclass(
                         );
                         let _ = SelectObject(hdc, old_br);
                         let pen = CreatePen(PS_SOLID, 3, a.accent);
-                        let old_pen = SelectObject(hdc, pen);
+                        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
                         let _ = MoveToEx(hdc, rc_i.left + 10, rc_i.bottom - 2, None);
                         let _ = LineTo(hdc, rc_i.right - 12, rc_i.bottom - 2);
                         let _ = SelectObject(hdc, old_pen);
@@ -2592,14 +2595,12 @@ unsafe extern "system" fn tabs_subclass(
                     Some(LPARAM(&mut item as *mut TCITEMW as isize)),
                 );
                 let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
-                let text = &buf[..len];
-                if !text.is_empty() {
+                if len > 0 {
                     let _ = SetBkMode(hdc, TRANSPARENT);
                     let _ = SetTextColor(hdc, if active { COL_TEXT } else { COL_TEXT_DIM });
                     let _ = DrawTextW(
                         hdc,
-                        PWSTR(text.as_ptr() as *mut u16),
-                        -1,
+                        &mut buf[..len],
                         &mut rc_i,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
@@ -2634,12 +2635,12 @@ unsafe extern "system" fn flat_btn_subclass(
                     dwHoverTime: 0,
                 };
                 let _ = TrackMouseEvent(&mut tme);
-                let _ = InvalidateRect(hwnd, None, false);
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
         WM_MOUSELEAVE => {
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = InvalidateRect(hwnd, None, false);
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
         WM_RBUTTONUP => {
             // Полоса закладок: правый клик — «Открыть» / «Удалить».
@@ -2668,13 +2669,18 @@ unsafe extern "system" fn flat_btn_subclass(
                         TPM_RETURNCMD | TPM_RIGHTBUTTON,
                         pt.x,
                         pt.y,
-                        0,
+                        None,
                         main,
                         None,
                     );
                     let _ = DestroyMenu(menu);
-                    if cmd != 0 {
-                        let _ = SendMessageW(main, WM_COMMAND, WPARAM(cmd as usize), LPARAM(0));
+                    if cmd.0 != 0 {
+                        let _ = SendMessageW(
+                            main,
+                            WM_COMMAND,
+                            Some(WPARAM(cmd.0 as usize)),
+                            Some(LPARAM(0)),
+                        );
                     }
                 }
                 return LRESULT(0);
@@ -2688,8 +2694,8 @@ unsafe extern "system" fn flat_btn_subclass(
 /// Отрисовка owner-draw кнопки оболочки (WM_DRAWITEM).
 unsafe fn draw_flat_button(app: &App, di: &DRAWITEMSTRUCT) {
     let hdc = di.hDC;
-    let selected = di.itemState & ODS_SELECTED != 0;
-    let disabled = di.itemState & ODS_DISABLED != 0;
+    let selected = di.itemState.0 & ODS_SELECTED.0 != 0;
+    let disabled = di.itemState.0 & ODS_DISABLED.0 != 0;
     let hovered = GetWindowLongPtrW(di.hwndItem, GWLP_USERDATA) != 0;
     let modern = app.settings.modern_chrome;
     let (bg, fg) = if !modern {
@@ -2714,18 +2720,17 @@ unsafe fn draw_flat_button(app: &App, di: &DRAWITEMSTRUCT) {
     let br = CreateSolidBrush(bg);
     let _ = FillRect(hdc, &di.rcItem, br);
     let _ = DeleteObject(HGDIOBJ(br.0));
-    let mut text: Vec<u16> = get_text(di.hwndItem)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let mut text: Vec<u16> = get_text(di.hwndItem).encode_utf16().collect();
+    if text.is_empty() {
+        return;
+    }
     let mut rc = di.rcItem;
     let _ = SetBkMode(hdc, TRANSPARENT);
     let _ = SetTextColor(hdc, fg);
     let old = SelectObject(hdc, ui_font());
     let _ = DrawTextW(
         hdc,
-        PWSTR(text.as_mut_ptr()),
-        -1,
+        &mut text,
         &mut rc,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
