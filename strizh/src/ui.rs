@@ -160,17 +160,17 @@ const PAL_LIGHT: Palette = Palette {
     press: COLORREF(0x00E0_DCDA),      // #DADCE0
 };
 
-/// Тёмная палитра того же макета.
+/// Тёмная палитра в духе Chrome (по умолчанию).
 const PAL_DARK: Palette = Palette {
-    chrome: COLORREF(0x0024_2120),     // #202124
-    toolbar: COLORREF(0x002D_2A29),    // #292A2D
-    omnibox: COLORREF(0x0043_403C),    // #3C4043
-    border: COLORREF(0x0068_635F),     // #5F6368
+    chrome: COLORREF(0x0021_1F1E),     // #1E1F21 — полоса вкладок
+    toolbar: COLORREF(0x002D_2A29),    // #292A2D — панель инструментов
+    omnibox: COLORREF(0x0024_2120),    // #202124 — адресная строка
+    border: COLORREF(0x0043_403C),     // #3C4043
     text: COLORREF(0x00ED_EAE8),       // #E8EAED
     text_dim: COLORREF(0x00A6_A09A),   // #9AA0A6
-    tab_active: COLORREF(0x0039_3632), // #323639
-    hover: COLORREF(0x0043_403C),      // #3C4043
-    press: COLORREF(0x0051_4D4A),      // #4A4D51
+    tab_active: COLORREF(0x003A_3635), // #35363A — активная вкладка
+    hover: COLORREF(0x003C_403C),      // #3C4043
+    press: COLORREF(0x004A_4D4A),      // #4A4D51
 };
 
 /// Текущая палитра: её читают обработчики отрисовки.
@@ -219,6 +219,8 @@ const TCM_SETPADDING_MSG: u32 = 0x1300 + 39; // внутренние отсту�
 static CUE_ADDR: OnceLock<Vec<u16>> = OnceLock::new();
 /// Индекс вкладки под курсором (-1 — нет): подсветка при наведении.
 static TAB_HOT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+/// Индекс вкладки, над «✕» которой курсор.
+static TAB_CLOSE_HOT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 const TIMER_UNLOAD: usize = 1;
 const TIMER_SPINNER: usize = 2; // анимация индикатора загрузки (140 мс)
@@ -1149,7 +1151,7 @@ impl App {
         } else {
             34
         };
-        let toolbar_h: i32 = if fs { 0 } else { 44 };
+        let toolbar_h: i32 = if fs { 0 } else { 46 };
         let find_h = if self.find_visible { 32 } else { 0 };
         let status_h = if fs { 0 } else { 22 };
         // Простой режим: кнопки чуть крупнее под большой шрифт.
@@ -1167,17 +1169,16 @@ impl App {
         // Кнопки навигации слева.
         let mut x = 8;
         for (_, bh) in &self.toolbar_left {
-            move_to(*bh, x, btn_y, 26, btn_h);
-            x += 28;
+            move_to(*bh, x, btn_y, 30, btn_h);
+            x += 32;
         }
 
         // Кнопки справа; «⋮» добавлена последней и стоит у правого края.
         let mut xr = w - 8;
         for (cmd, bh) in self.toolbar_right.iter().rev() {
             let bw = match *cmd {
-                CMD_FIND | CMD_BOOKMARKS => 48,
                 CMD_ZOOM_LABEL => 44,
-                _ => 26,
+                _ => 30,
             };
             xr -= bw;
             move_to(*bh, xr, btn_y, bw, btn_h);
@@ -1187,7 +1188,7 @@ impl App {
         // Адресная строка — скруглённая «пилюля» по центру панели.
         let addr_w = (xr - x - 8).max(80);
         if self.settings.modern_chrome {
-            let pill_h = 32;
+            let pill_h = 34;
             let pill_y = toolbar_y + (toolbar_h - pill_h) / 2;
             self.addr_pill = RECT {
                 left: x + 2,
@@ -1366,19 +1367,19 @@ impl App {
             mk(self, CMD_ADD_BOOKMARK, "☆", false);
         }
         if v.downloads {
-            mk(self, CMD_DOWNLOADS, "↓", false);
+            mk(self, CMD_DOWNLOADS, "⇩", false);
         }
         if v.history {
-            mk(self, CMD_HISTORY, "☰", false);
+            mk(self, CMD_HISTORY, "◷", false);
         }
         if v.bookmarks {
-            mk(self, CMD_BOOKMARKS, "Закл.", false);
+            mk(self, CMD_BOOKMARKS, "★", false);
         }
         if v.settings {
             mk(self, CMD_SETTINGS, "⚙", false);
         }
         if v.find {
-            mk(self, CMD_FIND, "Найти", false);
+            mk(self, CMD_FIND, "⌕", false);
         }
         if v.zoom {
             mk(self, CMD_ZOOM_OUT, "−", false);
@@ -1595,6 +1596,17 @@ impl App {
         for (_, h) in &self.panel_checks {
             move_to(*h, x0, y, cw, 22);
             y += 26;
+        }
+    }
+
+    /// Закрывает вкладку по её индексу в полосе (клик по «✕»).
+    fn close_tab_at(&mut self, idx: usize) {
+        let id = self.browser.tabs.get(idx).map(|t| t.id);
+        if let Some(id) = id {
+            if let Err(e) = self.browser.close_tab(id) {
+                self.status_hint = Some(e);
+            }
+            self.refresh_tab_views();
         }
     }
 
@@ -3157,9 +3169,9 @@ footer .cfg:hover{{background:rgba(255,255,255,.26)}}
                 }
                 if id == self.browser.active {
                     let t = if title.is_empty() {
-                        "Стриж".to_string()
+                        format!("Стриж {VERSION}")
                     } else {
-                        format!("{title} — Стриж")
+                        format!("{title} — Стриж {VERSION}")
                     };
                     set_text(self.hwnd, &t);
                 }
@@ -3703,6 +3715,7 @@ unsafe extern "system" fn tabs_subclass(
         let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
         let count = SendMessageW(hwnd, TCM_GETITEMCOUNT, None, None).0 as i32;
         let mut hot = -1i32;
+        let mut close = -1i32;
         for i in 0..count {
             let mut rc_i = RECT::default();
             SendMessageW(
@@ -3713,10 +3726,17 @@ unsafe extern "system" fn tabs_subclass(
             );
             if x >= rc_i.left && x < rc_i.right && y >= rc_i.top && y < rc_i.bottom {
                 hot = i;
+                if x >= rc_i.right - 26 {
+                    close = i;
+                }
                 break;
             }
         }
-        if TAB_HOT.swap(hot, std::sync::atomic::Ordering::Relaxed) != hot {
+        let mut dirty = TAB_HOT.swap(hot, std::sync::atomic::Ordering::Relaxed) != hot;
+        if TAB_CLOSE_HOT.swap(close, std::sync::atomic::Ordering::Relaxed) != close {
+            dirty = true;
+        }
+        if dirty {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
@@ -3733,10 +3753,36 @@ unsafe extern "system" fn tabs_subclass(
     }
     if msg == WM_MOUSELEAVE {
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        if TAB_HOT.swap(-1, std::sync::atomic::Ordering::Relaxed) != -1 {
+        let mut dirty = TAB_HOT.swap(-1, std::sync::atomic::Ordering::Relaxed) != -1;
+        if TAB_CLOSE_HOT.swap(-1, std::sync::atomic::Ordering::Relaxed) != -1 {
+            dirty = true;
+        }
+        if dirty {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         return DefSubclassProc(hwnd, msg, wparam, lparam);
+    }
+    if msg == WM_LBUTTONDOWN {
+        // Клик по «✕» закрывает именно эту вкладку.
+        let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+        let count = SendMessageW(hwnd, TCM_GETITEMCOUNT, None, None).0 as i32;
+        for i in 0..count {
+            let mut rc_i = RECT::default();
+            SendMessageW(
+                hwnd,
+                TCM_GETITEMRECT,
+                Some(WPARAM(i as usize)),
+                Some(LPARAM(&mut rc_i as *mut RECT as isize)),
+            );
+            if y >= rc_i.top && y < rc_i.bottom && x >= rc_i.right - 26 && x < rc_i.right {
+                let main = HWND(refdata as *mut c_void);
+                if let Some(app) = app_mut(main) {
+                    app.close_tab_at(i as usize);
+                }
+                return LRESULT(0);
+            }
+        }
     }
     if msg == WM_PAINT {
         let main = HWND(refdata as *mut c_void);
@@ -3764,6 +3810,18 @@ unsafe extern "system" fn tabs_subclass(
                     continue;
                 }
                 let active = i == sel;
+                // Тонкий разделитель между неактивными вкладками — как в Chrome.
+                if !active && i + 1 < count {
+                    let sep = RECT {
+                        left: rc_i.right - 1,
+                        top: rc_i.top + 6,
+                        right: rc_i.right,
+                        bottom: rc_i.bottom - 6,
+                    };
+                    let br = CreateSolidBrush(pal().border);
+                    let _ = FillRect(hdc, &sep, br);
+                    let _ = DeleteObject(HGDIOBJ(br.0));
+                }
                 if !active && TAB_HOT.load(std::sync::atomic::Ordering::Relaxed) == i as i32 {
                     if app_mut(main).is_some() {
                         let br = CreateSolidBrush(pal().hover);
@@ -3794,12 +3852,16 @@ unsafe extern "system" fn tabs_subclass(
                             10,
                         );
                         let _ = SelectObject(hdc, old_br);
-                        let pen = CreatePen(PS_SOLID, 3, a.accent);
-                        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-                        let _ = MoveToEx(hdc, rc_i.left + 10, rc_i.bottom - 2, None);
-                        let _ = LineTo(hdc, rc_i.right - 12, rc_i.bottom - 2);
-                        let _ = SelectObject(hdc, old_pen);
-                        let _ = DeleteObject(HGDIOBJ(pen.0));
+                        // Активная вкладка «сливается» с панелью инструментов.
+                        let merge = RECT {
+                            left: rc_i.left + 4,
+                            top: rc_i.bottom - 2,
+                            right: rc_i.right - 6,
+                            bottom: rc_i.bottom + 3,
+                        };
+                        let br = CreateSolidBrush(pal().tab_active);
+                        let _ = FillRect(hdc, &merge, br);
+                        let _ = DeleteObject(HGDIOBJ(br.0));
                     }
                 }
                 let mut item = TCITEMW {
@@ -3849,6 +3911,28 @@ unsafe extern "system" fn tabs_subclass(
                         );
                         rc_i.left += 18;
                     }
+                    // «✕» закрытия вкладки у правого края.
+                    let cx = rc_i.right - 14;
+                    let cy = (rc_i.top + rc_i.bottom) / 2;
+                    let mut x_glyph: Vec<u16> = "✕".encode_utf16().collect();
+                    let mut rc_x = RECT {
+                        left: cx - 9,
+                        top: cy - 9,
+                        right: cx + 9,
+                        bottom: cy + 9,
+                    };
+                    let close_hot = TAB_CLOSE_HOT.load(std::sync::atomic::Ordering::Relaxed) == i as i32;
+                    let _ = SetTextColor(
+                        hdc,
+                        if close_hot { pal().text } else { pal().text_dim },
+                    );
+                    let _ = DrawTextW(
+                        hdc,
+                        &mut x_glyph,
+                        &mut rc_x,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    rc_i.right -= 24;
                     let _ = SetTextColor(hdc, if active { pal().text } else { pal().text_dim });
                     let _ = DrawTextW(
                         hdc,
@@ -4096,10 +4180,78 @@ unsafe fn draw_flat_button(app: &App, di: &DRAWITEMSTRUCT) {
             .unwrap_or(false);
     let fg = if cur_wallpaper { app.accent } else { fg };
     let br = CreateSolidBrush(bg);
-    let _ = FillRect(hdc, &di.rcItem, br);
+    if modern && (hovered || selected) {
+        // Круглая подсветка кнопок панели — как в Chrome.
+        let old_br = SelectObject(hdc, HGDIOBJ(br.0));
+        let pen = CreatePen(PS_SOLID, 1, bg);
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = RoundRect(
+            hdc,
+            di.rcItem.left + 1,
+            di.rcItem.top,
+            di.rcItem.right - 1,
+            di.rcItem.bottom,
+            14,
+            14,
+        );
+        let _ = SelectObject(hdc, old_pen);
+        let _ = SelectObject(hdc, old_br);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    } else {
+        let _ = FillRect(hdc, &di.rcItem, br);
+    }
     let _ = DeleteObject(HGDIOBJ(br.0));
     let mut text: Vec<u16> = get_text(di.hwndItem).encode_utf16().collect();
     if text.is_empty() {
+        return;
+    }
+    // Полоса закладок: кружок с буквой + название — как «чипы» в Chrome.
+    if (CMD_BM_OPEN..CMD_BM_OPEN + 100).contains(&(di.CtlID as u16)) {
+        let r = di.rcItem;
+        let cy = (r.top + r.bottom) / 2;
+        let d = 16;
+        let br = CreateSolidBrush(app.accent);
+        let pen = CreatePen(PS_SOLID, 1, app.accent);
+        let old_br = SelectObject(hdc, HGDIOBJ(br.0));
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = Ellipse(hdc, r.left + 8, cy - d / 2, r.left + 8 + d, cy + d / 2);
+        let _ = SelectObject(hdc, old_br);
+        let _ = SelectObject(hdc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(br.0));
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let glyph: String = std::char::from_u32(text[0] as u32)
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_default();
+        let mut g: Vec<u16> = glyph.encode_utf16().collect();
+        let mut rc_g = RECT {
+            left: r.left + 8,
+            top: cy - d / 2,
+            right: r.left + 8 + d,
+            bottom: cy + d / 2,
+        };
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+        let old_font = SelectObject(hdc, ui_font());
+        let _ = DrawTextW(
+            hdc,
+            &mut g,
+            &mut rc_g,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let mut rc = RECT {
+            left: r.left + 30,
+            top: r.top,
+            right: r.right - 6,
+            bottom: r.bottom,
+        };
+        let _ = SetTextColor(hdc, fg);
+        let _ = DrawTextW(
+            hdc,
+            &mut text,
+            &mut rc,
+            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let _ = SelectObject(hdc, old_font);
         return;
     }
     let mut rc = di.rcItem;

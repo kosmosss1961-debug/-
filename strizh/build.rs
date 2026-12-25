@@ -5,7 +5,7 @@ fn main() {
     // вместо «Windows XP») и Per-Monitor DPI awareness.
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Strizh" version="1.8.0.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="Strizh" version="1.8.1.0" processorArchitecture="*"/>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
@@ -33,8 +33,8 @@ fn main() {
         .set("LegalCopyright", "© 2026 Strizh. Открытый исходный код (MIT).")
         .set("OriginalFilename", "strizh.exe")
         .set("InternalName", "strizh")
-        .set("FileVersion", "1.8.0.0")
-        .set("ProductVersion", "1.8.0.0")
+        .set("FileVersion", "1.8.1.0")
+        .set("ProductVersion", "1.8.1.0")
         .set_manifest(manifest)
         .compile()
         .expect("не удалось встроить ресурсы Windows");

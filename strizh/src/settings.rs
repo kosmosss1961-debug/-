@@ -59,14 +59,14 @@ impl Default for ToolbarVisibility {
             reload: true,
             home: true,
             new_tab: true,
-            close_tab: true,
+            close_tab: false,
             bookmark: true,
-            find: true,
-            zoom: true,
+            find: false,
+            zoom: false,
             downloads: true,
-            history: true,
-            bookmarks: true,
-            settings: true,
+            history: false,
+            bookmarks: false,
+            settings: false,
         }
     }
 }
@@ -159,7 +159,7 @@ impl Default for Settings {
             version: SETTINGS_VERSION,
             home_page: "https://duckduckgo.com".to_string(),
             search_template: "https://duckduckgo.com/?q={q}".to_string(),
-            theme: ThemeMode::Light,
+            theme: ThemeMode::Dark,
             accent_color: "#1a73e8".to_string(),
             dark_mode: DarkMode::System,
             adblock_enabled: true,
@@ -215,9 +215,23 @@ impl Settings {
             {
                 self.home_page = NEWTAB_URL.to_string();
             }
-            if self.ui_rev < 2 {
-                self.theme = ThemeMode::Light;
-            }
+            // Тёмная оболочка в духе Chrome и минимальная панель инструментов:
+            // лишние кнопки давно живут в меню «⋮».
+            self.theme = ThemeMode::Dark;
+            let t = &mut self.toolbar;
+            t.back = true;
+            t.forward = true;
+            t.reload = true;
+            t.home = true;
+            t.new_tab = true;
+            t.close_tab = false;
+            t.bookmark = true;
+            t.downloads = true;
+            t.find = false;
+            t.zoom = false;
+            t.history = false;
+            t.bookmarks = false;
+            t.settings = false;
             self.ui_rev = UI_REV;
         }
         if self.home_page.trim().is_empty() {
@@ -240,7 +254,7 @@ impl Settings {
 }
 
 /// Текущая ревизия оформления (увеличивается при смене облика оболочки).
-pub const UI_REV: u32 = 2;
+pub const UI_REV: u32 = 3;
 /// Служебный адрес новой вкладки Стрижа.
 pub const NEWTAB_URL: &str = "strizh://newtab";
 
