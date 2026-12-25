@@ -149,6 +149,8 @@ pub struct Settings {
     pub compact_tabs: bool,
     /// Боковая панель закладок слева.
     pub sidebar_left: bool,
+    /// Строка состояния внизу окна (по умолчанию скрыта — как в Chrome).
+    pub status_bar: bool,
     /// Ревизия оформления: по ней применяются миграции внешнего вида.
     pub ui_rev: u32,
 }
@@ -188,6 +190,7 @@ impl Default for Settings {
             ntp_shortcuts: true,
             compact_tabs: false,
             sidebar_left: false,
+            status_bar: false,
             ui_rev: UI_REV,
         }
     }
@@ -232,6 +235,7 @@ impl Settings {
             t.history = false;
             t.bookmarks = false;
             t.settings = false;
+            self.status_bar = false;
             self.ui_rev = UI_REV;
         }
         if self.home_page.trim().is_empty() {
@@ -254,7 +258,7 @@ impl Settings {
 }
 
 /// Текущая ревизия оформления (увеличивается при смене облика оболочки).
-pub const UI_REV: u32 = 3;
+pub const UI_REV: u32 = 4;
 /// Служебный адрес новой вкладки Стрижа.
 pub const NEWTAB_URL: &str = "strizh://newtab";
 

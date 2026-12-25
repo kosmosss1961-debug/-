@@ -118,6 +118,7 @@ const CMD_THEME_DARK: u16 = 54; // тёмная оболочка
 const CMD_AVATAR: u16 = 55; // круглый «аватар» профиля на панели
 const CMD_PANEL: u16 = 56; // панель оформления справа («Настроить Стриж»)
 const CMD_PANEL_CLOSE: u16 = 57; // закрыть панель оформления
+const CMD_STATUS_BAR: u16 = 58; // строка состояния внизу окна
 const CMD_WP_BASE: u16 = 70; // обои новой вкладки (70..=73)
 const CMD_SWATCH_BASE: u16 = 75; // цветовые схемы (75..=79)
 const CMD_WP_LAST: u16 = CMD_WP_BASE + 3; // последние обои
@@ -163,7 +164,7 @@ const PAL_LIGHT: Palette = Palette {
 /// Тёмная палитра в духе Chrome (по умолчанию).
 const PAL_DARK: Palette = Palette {
     chrome: COLORREF(0x0021_1F1E),     // #1E1F21 — полоса вкладок
-    toolbar: COLORREF(0x002D_2A29),    // #292A2D — панель инструментов
+    toolbar: COLORREF(0x003A_3635),    // #35363A — панель инструментов
     omnibox: COLORREF(0x0024_2120),    // #202124 — адресная строка
     border: COLORREF(0x0043_403C),     // #3C4043
     text: COLORREF(0x00ED_EAE8),       // #E8EAED
@@ -1147,13 +1148,13 @@ impl App {
         let tabs_h: i32 = if fs {
             0
         } else if self.settings.compact_tabs {
-            26
+            28
         } else {
-            34
+            38
         };
         let toolbar_h: i32 = if fs { 0 } else { 46 };
         let find_h = if self.find_visible { 32 } else { 0 };
-        let status_h = if fs { 0 } else { 22 };
+        let status_h = if fs || !self.settings.status_bar { 0 } else { 22 };
         // Простой режим: кнопки чуть крупнее под большой шрифт.
         let simple = self.settings.complexity == ComplexityMode::Simple;
         let btn_h: i32 = if simple { 26 } else { 24 };
@@ -1254,6 +1255,12 @@ impl App {
             move_to(self.find_controls[4], w - 96, fy, 34, 24);
         }
 
+        unsafe {
+            let _ = ShowWindow(
+                self.status,
+                if status_h > 0 { SW_SHOWNA } else { SW_HIDE },
+            );
+        }
         move_to(self.status, 0, h - status_h, w, status_h);
 
         // Боковая панель закладок слева (скрыта в полноэкранном режиме).
@@ -1623,9 +1630,9 @@ impl App {
         unsafe {
             // Крупные вкладки-карточки: внутренние отступы текста.
             let pad = if self.settings.compact_tabs {
-                (5i32 << 16) | 10i32
+                (6i32 << 16) | 10i32
             } else {
-                (8i32 << 16) | 14i32
+                (10i32 << 16) | 14i32
             };
             SendMessageW(
                 self.tabs,
@@ -1912,6 +1919,18 @@ impl App {
                     "Панель «Настроить Стриж» открыта".into()
                 } else {
                     "Панель оформления скрыта".into()
+                });
+                self.update_status();
+            }
+            CMD_STATUS_BAR => {
+                self.settings.status_bar = !self.settings.status_bar;
+                self.persist_settings();
+                self.sync_menu_checks();
+                self.layout();
+                self.status_hint = Some(if self.settings.status_bar {
+                    "Строка состояния включена".into()
+                } else {
+                    "Строка состояния скрыта".into()
                 });
                 self.update_status();
             }
@@ -2824,6 +2843,12 @@ footer .cfg:hover{{background:rgba(255,255,255,.26)}}
                 on(self.settings.compact_tabs),
                 CMD_COMPACT_TABS as usize,
                 w!("Компактные вкладки"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                on(self.settings.status_bar),
+                CMD_STATUS_BAR as usize,
+                w!("Строка состояния"),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
             let _ = AppendMenuW(menu, on(light), CMD_THEME_LIGHT as usize, w!("Светлая тема"));
