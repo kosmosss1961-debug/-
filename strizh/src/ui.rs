@@ -1523,16 +1523,12 @@ impl App {
                 let _ = ShowWindow(*h, if vis { SW_SHOWNA } else { SW_HIDE });
             }
         }
-        let wall = self.settings.ntp_wallpaper.clone();
-        for (i, (_, h)) in self.panel_wallpapers.iter().enumerate() {
-            if h.0.is_null() {
-                continue;
+        for (_, h) in &self.panel_wallpapers {
+            if !h.0.is_null() {
+                unsafe {
+                    let _ = InvalidateRect(Some(*h), None, true);
+                }
             }
-            unsafe {
-                let _ = InvalidateRect(Some(*h), None, true);
-            }
-            let _ = i;
-            let _ = &wall;
         }
         let checks = [
             (CMD_BOOKMARK_BAR, self.settings.bookmarks_bar),
@@ -1593,7 +1589,6 @@ impl App {
             let cx = if i % 2 == 0 { x0 } else { x0 + half + 8 };
             move_to(*h, cx, y + (i as i32 / 2) * 32, half, 28);
         }
-        y += 4 * 0;
         y += 32 * 2 + 14;
         move_to(self.panel_labels[2], x0, y, cw, 16);
         y += 22;
