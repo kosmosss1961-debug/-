@@ -1211,13 +1211,13 @@ impl App {
 
         // Полоса вкладок сверху: кнопки «＋»/«✕» у правого края, затем вкладки.
         let mut tr = w - 8;
-        let tab_btn_h = (tabs_h - 8).max(16);
+        let tab_btn_h = (tabs_h - 12).max(16);
         for (_, bh) in self.tab_row_btns.iter().rev() {
-            tr -= 24;
-            move_to(*bh, tr, 4, 24, tab_btn_h);
+            tr -= 26;
+            move_to(*bh, tr, 6, 26, tab_btn_h);
             tr -= 2;
         }
-        move_to(self.tabs, 4, 4, (tr - 8).max(120), tabs_h - 6);
+        move_to(self.tabs, 4, 3, (tr - 8).max(120), tabs_h - 4);
 
         // Полоса закладок — под панелью инструментов.
         let bm_y = toolbar_y + toolbar_h;
@@ -1630,9 +1630,9 @@ impl App {
         unsafe {
             // Крупные вкладки-карточки: внутренние отступы текста.
             let pad = if self.settings.compact_tabs {
-                (6i32 << 16) | 10i32
+                (5i32 << 16) | 10i32
             } else {
-                (10i32 << 16) | 14i32
+                (8i32 << 16) | 14i32
             };
             SendMessageW(
                 self.tabs,
