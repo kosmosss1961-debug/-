@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Gdi::{
     MoveToEx, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, RoundRect,
     SelectObject, SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE, DT_CENTER, DT_NOPREFIX,
     DT_SINGLELINE, DT_VCENTER, DEFAULT_GUI_FONT, FONT_CHARSET, FONT_QUALITY, HBRUSH, HGDIOBJ,
-    HDC, LOGFONTW, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    HDC, LOGFONTW, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -111,20 +111,70 @@ const CMD_BOOKMARK_BAR: u16 = 48; // полоса закладок под вкл
 const CMD_COMPACT_TABS: u16 = 49; // компактная полоса вкладок
 const CMD_NTP_SHORTCUTS: u16 = 50; // ярлыки на новой вкладке
 const CMD_SIDEBAR: u16 = 51; // боковая панель закладок слева
+const CMD_MENU: u16 = 52; // меню «⋮» на панели инструментов
+const CMD_THEME_LIGHT: u16 = 53; // светлая оболочка
+const CMD_THEME_DARK: u16 = 54; // тёмная оболочка
 const CMD_SB_OPEN: u16 = 800; // панель: открыть выделенную закладку
 const CMD_SB_DELETE: u16 = 801; // панель: удалить выделенную закладку
 const CMD_BM_OPEN: u16 = 600; // полоса закладок: открыть (600+i)
 const CMD_BM_DELETE: u16 = 700; // полоса закладок: удалить (700+i)
 
-// Палитра современной тёмной оболочки (COLORREF = 0x00BBGGRR).
-const COL_CHROME: COLORREF = COLORREF(0x0029_2F22); // #222F29 — фон панелей
-const COL_OMNIBOX: COLORREF = COLORREF(0x0017_1B13); // #131B17 — адресная строка
-const COL_BORDER: COLORREF = COLORREF(0x0049_543E); // #3E5449 — рамка без фокуса
-const COL_TEXT: COLORREF = COLORREF(0x00DC_E7E1); // #DCE7E1 — основной текст
-const COL_TEXT_DIM: COLORREF = COLORREF(0x009D_B3A8); // #9DB3A8 — приглушённый
-const COL_TAB_ACTIVE: COLORREF = COLORREF(0x002E_413A); // #2E413A — активная вкладка
-const COL_BTN_HOVER: COLORREF = COLORREF(0x002A_3B34); // #2A3B34 — наведение
-const COL_BTN_PRESS: COLORREF = COLORREF(0x003A_5147); // #3A5147 — нажатие
+// --- палитра оболочки -------------------------------------------------------
+/// Цвета оболочки (COLORREF = 0x00BBGGRR). Набор меняется вместе с темой:
+/// светлая повторяет макет Lumen, тёмная — ночной вариант того же макета.
+#[derive(Clone, Copy)]
+struct Palette {
+    /// Полоса вкладок и общий фон окна.
+    chrome: COLORREF,
+    /// Панель инструментов и полоса закладок.
+    toolbar: COLORREF,
+    /// Фон адресной строки.
+    omnibox: COLORREF,
+    border: COLORREF,
+    text: COLORREF,
+    text_dim: COLORREF,
+    /// Карточка активной вкладки.
+    tab_active: COLORREF,
+    hover: COLORREF,
+    press: COLORREF,
+}
+
+/// Светлая палитра макета Lumen (по умолчанию).
+const PAL_LIGHT: Palette = Palette {
+    chrome: COLORREF(0x00ED_EAE8),     // #E8EAED — полоса вкладок
+    toolbar: COLORREF(0x00FF_FFFF),    // #FFFFFF — панель инструментов
+    omnibox: COLORREF(0x00F4_F3F1),    // #F1F3F4 — адресная строка
+    border: COLORREF(0x00E0_DCDA),     // #DADCE0
+    text: COLORREF(0x0024_2120),       // #202124
+    text_dim: COLORREF(0x0068_635F),   // #5F6368
+    tab_active: COLORREF(0x00FF_FFFF), // #FFFFFF — активная вкладка
+    hover: COLORREF(0x00F4_F3F1),      // #F1F3F4
+    press: COLORREF(0x00E0_DCDA),      // #DADCE0
+};
+
+/// Тёмная палитра того же макета.
+const PAL_DARK: Palette = Palette {
+    chrome: COLORREF(0x0024_2120),     // #202124
+    toolbar: COLORREF(0x002D_2A29),    // #292A2D
+    omnibox: COLORREF(0x0043_403C),    // #3C4043
+    border: COLORREF(0x0068_635F),     // #5F6368
+    text: COLORREF(0x00ED_EAE8),       // #E8EAED
+    text_dim: COLORREF(0x00A6_A09A),   // #9AA0A6
+    tab_active: COLORREF(0x0039_3632), // #323639
+    hover: COLORREF(0x0043_403C),      // #3C4043
+    press: COLORREF(0x0051_4D4A),      // #4A4D51
+};
+
+/// Текущая палитра: её читают обработчики отрисовки.
+static PALETTE: Mutex<Palette> = Mutex::new(PAL_LIGHT);
+
+fn pal() -> Palette {
+    *PALETTE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_pal(p: Palette) {
+    *PALETTE.lock().unwrap_or_else(|e| e.into_inner()) = p;
+}
 const CMD_ZOOM_LABEL: u16 = 199; // надпись масштаба (никогда не диспетчеризуется)
 
 // Идентификаторы элементов главного окна (>= 200)
@@ -135,6 +185,9 @@ const IDC_STATUS: u16 = 211;
 const IDC_VIEWPORT: u16 = 212;
 const IDC_SIDEBAR: u16 = 213; // список закладок в боковой панели
 const IDC_SUGGEST: u16 = 214; // выпадающие подсказки адресной строки
+
+/// Версия продукта — печатается в заголовке окна (чтобы отличать сборки).
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Сообщения
 const WM_EVENTS: u32 = WM_APP; // очередь событий WebView2
@@ -827,10 +880,14 @@ struct App {
     spinner_frame: usize,
     /// Зашифрованный контейнер паролей (общий с диалогом «Пароли…»).
     passwords: Rc<RefCell<PasswordStore>>,
-    /// Кисти современной тёмной оболочки.
+    /// Кисти оболочки (перекрашиваются вместе с темой).
     chrome_brush: HBRUSH,
+    toolbar_brush: HBRUSH,
     omnibox_brush: HBRUSH,
     tab_brush: HBRUSH,
+    /// Прямоугольники панели инструментов и полосы закладок (рисует WM_PAINT).
+    toolbar_rect: RECT,
+    bm_rect: RECT,
     /// Прямоугольник «пилюли» адресной строки (рисует главное окно в WM_PAINT).
     addr_pill: RECT,
     /// Фокус в адресной строке (акцентная рамка пилюли).
@@ -1050,27 +1107,39 @@ impl App {
         let h = r.bottom;
         // В полноэкранном режиме (F11) оболочка скрыта — страница на весь клиент.
         let fs = self.fullscreen;
-        let row1 = if fs { 0 } else { 34 };
+        // Порядок как в макете Lumen: вкладки сверху, под ними панель
+        // инструментов, затем полоса закладок и страница.
         let tabs_h: i32 = if fs {
             0
         } else if self.settings.compact_tabs {
-            20
-        } else {
             26
+        } else {
+            34
         };
+        let toolbar_h: i32 = if fs { 0 } else { 44 };
         let find_h = if self.find_visible { 32 } else { 0 };
         let status_h = if fs { 0 } else { 22 };
-        // Простой режим: панель чуть выше под крупный шрифт.
+        // Простой режим: кнопки чуть крупнее под большой шрифт.
         let simple = self.settings.complexity == ComplexityMode::Simple;
-        let (btn_h, btn_y) = if simple { (26, 4) } else { (24, 5) };
+        let btn_h: i32 = if simple { 26 } else { 24 };
+        let toolbar_y = tabs_h;
+        let btn_y = toolbar_y + (toolbar_h - btn_h) / 2;
+        self.toolbar_rect = RECT {
+            left: 0,
+            top: toolbar_y,
+            right: w,
+            bottom: toolbar_y + toolbar_h,
+        };
 
-        let mut x = 6;
+        // Кнопки навигации слева.
+        let mut x = 8;
         for (_, bh) in &self.toolbar_left {
             move_to(*bh, x, btn_y, 26, btn_h);
             x += 28;
         }
 
-        let mut xr = w - 6;
+        // Кнопки справа; «⋮» добавлена последней и стоит у правого края.
+        let mut xr = w - 8;
         for (cmd, bh) in self.toolbar_right.iter().rev() {
             let bw = match *cmd {
                 CMD_FIND | CMD_BOOKMARKS => 48,
@@ -1082,41 +1151,56 @@ impl App {
             xr -= 2;
         }
 
-        let addr_w = (xr - x - 6).max(80);
+        // Адресная строка — скруглённая «пилюля» по центру панели.
+        let addr_w = (xr - x - 8).max(80);
         if self.settings.modern_chrome {
-            // Скруглённая «пилюля»: рамку рисует главное окно (WM_PAINT),
-            // поле ввода вставлено внутрь с отступом.
+            let pill_h = 32;
+            let pill_y = toolbar_y + (toolbar_h - pill_h) / 2;
             self.addr_pill = RECT {
                 left: x + 2,
-                top: btn_y - 4,
+                top: pill_y,
                 right: x + 2 + addr_w,
-                bottom: btn_y + btn_h + 4,
+                bottom: pill_y + pill_h,
             };
-            move_to(self.addr, x + 8, btn_y - 1, addr_w - 12, btn_h + 2);
+            // Слева внутри пилюли — значок поиска, текст поля начинается после него.
+            move_to(self.addr, x + 28, pill_y + 6, (addr_w - 38).max(40), pill_h - 12);
         } else {
-            self.addr_pill = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            self.addr_pill = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
             move_to(self.addr, x + 2, btn_y, addr_w, btn_h);
         }
 
-        let mut tr = w - 6;
-        let tab_btn_h = tabs_h.saturating_sub(4).max(16);
+        // Полоса вкладок сверху: кнопки «＋»/«✕» у правого края, затем вкладки.
+        let mut tr = w - 8;
+        let tab_btn_h = (tabs_h - 8).max(16);
         for (_, bh) in self.tab_row_btns.iter().rev() {
             tr -= 24;
-            move_to(*bh, tr, row1 + 2, 24, tab_btn_h);
+            move_to(*bh, tr, 4, 24, tab_btn_h);
             tr -= 2;
         }
-        move_to(self.tabs, 4, row1 + 2, (tr - 8).max(120), tabs_h);
+        move_to(self.tabs, 4, 4, (tr - 8).max(120), tabs_h - 6);
 
-        // Полоса закладок — под строкой вкладок (скрыта в полноэкранном режиме).
+        // Полоса закладок — под панелью инструментов.
+        let bm_y = toolbar_y + toolbar_h;
         let bm_h = if self.bookmark_visible() && !self.bookmark_btns.is_empty() {
-            24
+            32
         } else {
             0
         };
+        self.bm_rect = RECT {
+            left: 0,
+            top: bm_y,
+            right: w,
+            bottom: bm_y + bm_h,
+        };
         if bm_h > 0 {
-            let mut bx = 6;
+            let mut bx = 8;
             for (_, _, bh, bw) in &self.bookmark_btns {
-                move_to(*bh, bx, row1 + tabs_h + 3, *bw, 19);
+                move_to(*bh, bx, bm_y + 5, *bw, 22);
                 bx += *bw + 4;
             }
         }
@@ -1127,7 +1211,7 @@ impl App {
             }
         }
 
-        let fy = row1 + tabs_h + bm_h + 4;
+        let fy = bm_y + bm_h + 4;
         if self.find_controls.len() == 5 {
             move_to(self.find_controls[0], 6, fy, (w - 260).max(120), 24);
             move_to(self.find_controls[1], w - 250, fy, 76, 24);
@@ -1146,12 +1230,11 @@ impl App {
                 if side_w > 0 { SW_SHOW } else { SW_HIDE },
             );
         }
+        let vy = bm_y + bm_h + find_h;
         if side_w > 0 {
-            let vy0 = row1 + tabs_h + bm_h + find_h;
-            move_to(self.sidebar, 0, vy0, side_w, (h - status_h - vy0).max(80));
+            move_to(self.sidebar, 0, vy, side_w, (h - status_h - vy).max(80));
         }
 
-        let vy = row1 + tabs_h + bm_h + find_h;
         move_to(self.viewport, side_w, vy, (w - side_w).max(100), (h - status_h - vy).max(50));
         // Подсказки адресной строки прячем при любой переразметке.
         unsafe {
@@ -1281,6 +1364,8 @@ impl App {
             mk(self, CMD_DEVTOOLS, "</>", false);
             mk(self, CMD_MEMORY, "RAM", false);
         }
+        // «⋮» — главное меню; всегда крайняя справа.
+        mk(self, CMD_MENU, "⋮", false);
         self.layout();
         self.update_zoom_label();
     }
@@ -1436,9 +1521,9 @@ impl App {
                 }
             }
             let title = if t.title.is_empty() {
-                "Стриж".to_string()
+                format!("Стриж {VERSION}")
             } else {
-                format!("{} — Стриж", t.title)
+                format!("{} — Стриж {VERSION}", t.title)
             };
             set_text(self.hwnd, &title);
         }
@@ -1487,7 +1572,17 @@ impl App {
             }
             CMD_HOME => {
                 let url = self.settings.home_page.clone();
-                self.navigate(&url);
+                if url.trim().is_empty() || url.starts_with("strizh://newtab") {
+                    // Домашняя страница — новая вкладка Стрижа (макет Lumen).
+                    let html = self.ntp_html();
+                    let a = self.browser.active;
+                    if let Err(e) = self.browser.show_ntp(a, &html) {
+                        self.status_hint = Some(e);
+                    }
+                    self.refresh_tab_views();
+                } else {
+                    self.navigate(&url);
+                }
             }
             CMD_NEW_TAB => {
                 match self.browser.create_tab(None) {
@@ -1555,6 +1650,26 @@ impl App {
             CMD_NEW_WINDOW => spawn_self(&[]),
             CMD_INCOGNITO => spawn_self(&["--incognito"]),
             CMD_FULLSCREEN => self.toggle_fullscreen(),
+            CMD_MENU => self.show_main_menu(),
+            CMD_THEME_LIGHT | CMD_THEME_DARK => {
+                self.settings.theme = if id == CMD_THEME_LIGHT {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                };
+                self.persist_settings();
+                self.apply_theme();
+                self.sync_menu_checks();
+                self.status_hint = Some(
+                    if id == CMD_THEME_LIGHT {
+                        "Светлая тема включена"
+                    } else {
+                        "Тёмная тема включена"
+                    }
+                    .into(),
+                );
+                self.update_status();
+            }
             CMD_MODERN_CHROME => {
                 self.settings.modern_chrome = !self.settings.modern_chrome;
                 self.persist_settings();
@@ -2299,13 +2414,127 @@ footer .cfg:hover{{background:rgba(255,255,255,.26)}}
         self.update_status();
     }
 
-    fn apply_theme(&self) {
+    /// Меню «⋮» на панели инструментов — заменяет классическую строку меню.
+    fn show_main_menu(&mut self) {
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        let on = |v: bool| if v { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let light = matches!(self.settings.theme, ThemeMode::Light);
+        let dark = matches!(self.settings.theme, ThemeMode::Dark);
+        unsafe {
+            let _ = AppendMenuW(menu, MF_STRING, CMD_NEW_TAB as usize, w!("Новая вкладка"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_NEW_WINDOW as usize, w!("Новое окно"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_INCOGNITO as usize, w!("Окно инкогнито"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_BOOKMARKS as usize, w!("Закладки…"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_HISTORY as usize, w!("История…"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_DOWNLOADS as usize, w!("Загрузки…"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_FIND as usize, w!("Найти на странице…"));
+            let _ = AppendMenuW(
+                menu,
+                on(self.settings.sidebar_left),
+                CMD_SIDEBAR as usize,
+                w!("Панель закладок слева"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                on(self.settings.bookmarks_bar),
+                CMD_BOOKMARK_BAR as usize,
+                w!("Панель закладок"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                on(self.settings.ntp_shortcuts),
+                CMD_NTP_SHORTCUTS as usize,
+                w!("Ярлыки на новой вкладке"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                on(self.settings.compact_tabs),
+                CMD_COMPACT_TABS as usize,
+                w!("Компактные вкладки"),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+            let _ = AppendMenuW(menu, on(light), CMD_THEME_LIGHT as usize, w!("Светлая тема"));
+            let _ = AppendMenuW(menu, on(dark), CMD_THEME_DARK as usize, w!("Тёмная тема"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, w!("Настройки…"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_ABOUT as usize, w!("О программе…"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Выход"));
+
+            // Меню выпадает из-под кнопки «⋮».
+            let mut pt = POINT::default();
+            let mut found = false;
+            for (cmd, h) in &self.toolbar_right {
+                if *cmd == CMD_MENU {
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(*h, &mut rc);
+                    pt = POINT {
+                        x: rc.left,
+                        y: rc.bottom + 4,
+                    };
+                    found = true;
+                }
+            }
+            if !found {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(self.hwnd, &mut rc);
+                pt = POINT {
+                    x: rc.right - 60,
+                    y: rc.top + 90,
+                };
+            }
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                None,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            if cmd.0 != 0 {
+                self.dispatch(cmd.0 as u16);
+            }
+        }
+    }
+
+    fn apply_theme(&mut self) {
         let dark = match self.settings.theme {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
             ThemeMode::System => system_dark_mode(),
         };
+        set_pal(if dark { PAL_DARK } else { PAL_LIGHT });
+        let p = pal();
+        unsafe {
+            for b in [
+                self.chrome_brush,
+                self.toolbar_brush,
+                self.omnibox_brush,
+                self.tab_brush,
+            ] {
+                if !b.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(b.0));
+                }
+            }
+            self.chrome_brush = CreateSolidBrush(p.chrome);
+            self.toolbar_brush = CreateSolidBrush(p.toolbar);
+            self.omnibox_brush = CreateSolidBrush(p.omnibox);
+            self.tab_brush = CreateSolidBrush(p.tab_active);
+        }
         set_dark_title(self.hwnd, dark);
+        unsafe {
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        }
     }
 
     fn update_timer(&mut self) {
@@ -2881,11 +3110,31 @@ unsafe extern "system" fn main_wnd_proc(
                         let hdc = BeginPaint(hwnd, &mut ps);
                         let rc = client_rect(hwnd);
                         let _ = FillRect(hdc, &rc, app.chrome_brush);
+                        // Панель инструментов и полоса закладок — светлее фона вкладок.
+                        for area in [app.toolbar_rect, app.bm_rect] {
+                            if area.bottom > area.top && area.right > area.left {
+                                let _ = FillRect(hdc, &area, app.toolbar_brush);
+                            }
+                        }
+                        // Тонкие разделители между полосами.
+                        let line = CreateSolidBrush(pal().border);
+                        for area in [app.toolbar_rect, app.bm_rect] {
+                            if area.bottom > area.top {
+                                let sep = RECT {
+                                    left: 0,
+                                    top: area.bottom - 1,
+                                    right: rc.right,
+                                    bottom: area.bottom,
+                                };
+                                let _ = FillRect(hdc, &sep, line);
+                            }
+                        }
+                        let _ = DeleteObject(HGDIOBJ(line.0));
                         // «Пилюля» адресной строки: скруглённая заливка + рамка.
                         let pill = app.addr_pill;
                         if pill.right > pill.left {
                             let focused = app.addr_focused;
-                            let border = if focused { app.accent } else { COL_BORDER };
+                            let border = if focused { app.accent } else { pal().border };
                             let pen = CreatePen(PS_SOLID, if focused { 2 } else { 1 }, border);
                             let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
                             let old_br = SelectObject(hdc, HGDIOBJ(app.omnibox_brush.0));
@@ -2898,6 +3147,17 @@ unsafe extern "system" fn main_wnd_proc(
                                 16,
                                 16,
                             );
+                            let _ = SelectObject(hdc, old_br);
+                            let _ = SelectObject(hdc, old_pen);
+                            let _ = DeleteObject(HGDIOBJ(pen.0));
+                            // Значок поиска в начале пилюли: кружок и «ручка».
+                            let pen = CreatePen(PS_SOLID, 2, pal().text_dim);
+                            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                            let old_br = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                            let cy = (pill.top + pill.bottom) / 2;
+                            let _ = Ellipse(hdc, pill.left + 11, cy - 6, pill.left + 23, cy + 6);
+                            let _ = MoveToEx(hdc, pill.left + 22, cy + 5, None);
+                            let _ = LineTo(hdc, pill.left + 27, cy + 10);
                             let _ = SelectObject(hdc, old_br);
                             let _ = SelectObject(hdc, old_pen);
                             let _ = DeleteObject(HGDIOBJ(pen.0));
@@ -2915,8 +3175,8 @@ unsafe extern "system" fn main_wnd_proc(
                 if app.settings.modern_chrome && (child == app.addr || child == app.find_edit) {
                     unsafe {
                         let hdc = HDC(wparam.0 as *mut c_void);
-                        let _ = SetBkColor(hdc, COL_OMNIBOX);
-                        let _ = SetTextColor(hdc, COL_TEXT);
+                        let _ = SetBkColor(hdc, pal().omnibox);
+                        let _ = SetTextColor(hdc, pal().text);
                     }
                     return LRESULT(app.omnibox_brush.0 as isize);
                 }
@@ -2942,8 +3202,8 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(app) = app_mut(hwnd) {
                     let hdc = HDC(wparam.0 as *mut c_void);
                     if app.settings.modern_chrome {
-                        let _ = SetBkColor(hdc, COL_CHROME);
-                        let _ = SetTextColor(hdc, COL_TEXT_DIM);
+                        let _ = SetBkColor(hdc, pal().chrome);
+                        let _ = SetTextColor(hdc, pal().text_dim);
                         let _ = SetBkMode(hdc, TRANSPARENT);
                         return LRESULT(app.chrome_brush.0 as isize);
                     }
@@ -2956,8 +3216,8 @@ unsafe extern "system" fn main_wnd_proc(
                 if app.settings.modern_chrome {
                     // Надписи оболочки (масштаб и др.) на тёмном фоне.
                     let hdc = HDC(wparam.0 as *mut c_void);
-                    let _ = SetBkColor(hdc, COL_CHROME);
-                    let _ = SetTextColor(hdc, COL_TEXT);
+                    let _ = SetBkColor(hdc, pal().chrome);
+                    let _ = SetTextColor(hdc, pal().text);
                     let _ = SetBkMode(hdc, TRANSPARENT);
                     return LRESULT(app.chrome_brush.0 as isize);
                 }
@@ -3142,8 +3402,8 @@ unsafe extern "system" fn tabs_subclass(
                         .unwrap_or_default();
                     if !glyph.is_empty() {
                         let cy = (rc_i.top + rc_i.bottom) / 2;
-                        let pen = CreatePen(PS_SOLID, 1, COL_BTN_PRESS);
-                        let br = CreateSolidBrush(COL_BTN_PRESS);
+                        let pen = CreatePen(PS_SOLID, 1, pal().press);
+                        let br = CreateSolidBrush(pal().press);
                         let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
                         let old_br = SelectObject(hdc, HGDIOBJ(br.0));
                         let _ = Ellipse(hdc, rc_i.left + 6, cy - 7, rc_i.left + 20, cy + 7);
@@ -3158,7 +3418,7 @@ unsafe extern "system" fn tabs_subclass(
                             bottom: cy + 7,
                         };
                         let mut g: Vec<u16> = glyph.encode_utf16().collect();
-                        let _ = SetTextColor(hdc, COL_TEXT);
+                        let _ = SetTextColor(hdc, pal().text);
                         let _ = DrawTextW(
                             hdc,
                             &mut g,
@@ -3167,7 +3427,7 @@ unsafe extern "system" fn tabs_subclass(
                         );
                         rc_i.left += 18;
                     }
-                    let _ = SetTextColor(hdc, if active { COL_TEXT } else { COL_TEXT_DIM });
+                    let _ = SetTextColor(hdc, if active { pal().text } else { pal().text_dim });
                     let _ = DrawTextW(
                         hdc,
                         &mut buf[..len],
@@ -3328,13 +3588,13 @@ unsafe fn draw_flat_button(app: &App, di: &DRAWITEMSTRUCT) {
             (COLORREF(0x00EF_EFEF), COLORREF(0x0020_2020))
         }
     } else if disabled {
-        (COL_CHROME, COL_TEXT_DIM)
+        (pal().chrome, pal().text_dim)
     } else if selected {
-        (COL_BTN_PRESS, COL_TEXT)
+        (pal().press, pal().text)
     } else if hovered {
-        (COL_BTN_HOVER, COL_TEXT)
+        (pal().hover, pal().text)
     } else {
-        (COL_CHROME, COL_TEXT)
+        (pal().chrome, pal().text)
     };
     let br = CreateSolidBrush(bg);
     let _ = FillRect(hdc, &di.rcItem, br);
@@ -3925,7 +4185,13 @@ impl SettingsState {
     }
 
     fn fill(&mut self, s: &Settings) {
-        set_text(self.home, &s.home_page);
+        // Служебный адрес новой вкладки в поле не показываем — пустое значит «Стриж».
+        let home_text = if s.home_page.starts_with(settings::NEWTAB_URL) {
+            String::new()
+        } else {
+            s.home_page.clone()
+        };
+        set_text(self.home, &home_text);
         set_text(self.search, &s.search_template);
         let eng = SEARCH_PRESETS
             .iter()
@@ -4035,7 +4301,12 @@ impl SettingsState {
 
     fn build(&self, dlg: HWND) -> Option<Settings> {
         let mut s = self.base.clone();
-        s.home_page = get_text(self.home);
+        let home_text = get_text(self.home);
+        s.home_page = if home_text.trim().is_empty() {
+            settings::NEWTAB_URL.to_string()
+        } else {
+            home_text
+        };
         s.search_template = match combo_sel(self.engine) {
             Some(i) if i < SEARCH_PRESETS.len() => SEARCH_PRESETS[i].to_string(),
             _ => get_text(self.search),
@@ -5622,9 +5893,9 @@ pub fn run(incognito: bool) -> Result<(), String> {
 
     register_class(w!("StrizhMain"), Some(main_wnd_proc));
     let window_title = if incognito {
-        HSTRING::from("Стриж — инкогнито")
+        HSTRING::from(format!("Стриж {VERSION} — инкогнито"))
     } else {
-        HSTRING::from("Стриж")
+        HSTRING::from(format!("Стриж {VERSION}"))
     };
     let hwnd = unsafe {
         CreateWindowExW(
@@ -5814,9 +6085,13 @@ pub fn run(incognito: bool) -> Result<(), String> {
         }
     }
 
+    // Классическая строка меню больше не занимает место: все команды
+    // собраны в меню «⋮» на панели инструментов (см. show_main_menu).
     let menu = build_menu().map_err(|e| e.to_string())?;
     unsafe {
-        let _ = SetMenu(hwnd, Some(menu));
+        let _ = SetMenu(hwnd, None);
+        let _ = DrawMenuBar(hwnd);
+        let _ = DestroyMenu(menu);
     }
 
     // Окружение WebView2 и приложение.
@@ -5874,9 +6149,12 @@ pub fn run(incognito: bool) -> Result<(), String> {
         data_path: db_path.clone(),
         spinner_frame: 0,
         passwords: Rc::new(RefCell::new(PasswordStore::open_default())),
-        chrome_brush: unsafe { CreateSolidBrush(COL_CHROME) },
-        omnibox_brush: unsafe { CreateSolidBrush(COL_OMNIBOX) },
-        tab_brush: unsafe { CreateSolidBrush(COL_TAB_ACTIVE) },
+        chrome_brush: unsafe { CreateSolidBrush(pal().chrome) },
+        toolbar_brush: unsafe { CreateSolidBrush(pal().toolbar) },
+        omnibox_brush: unsafe { CreateSolidBrush(pal().omnibox) },
+        tab_brush: unsafe { CreateSolidBrush(pal().tab_active) },
+        toolbar_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        bm_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
         addr_pill: RECT { left: 0, top: 0, right: 0, bottom: 0 },
         addr_focused: false,
         bookmark_btns: Vec::new(),
@@ -5904,7 +6182,19 @@ pub fn run(incognito: bool) -> Result<(), String> {
     }
     let app = unsafe { &mut *ptr };
     if restore_urls.is_empty() {
-        if let Err(e) = app.browser.create_tab(Some(&settings0.home_page)) {
+        let home = settings0.home_page.trim().to_string();
+        if home.is_empty() || home.starts_with("strizh://newtab") {
+            // Стартуем с новой вкладки — как в макете (обои, лого, ярлыки).
+            match app.browser.create_tab(None) {
+                Ok(id) => {
+                    let html = app.ntp_html();
+                    if let Err(e) = app.browser.show_ntp(id, &html) {
+                        app.status_hint = Some(e);
+                    }
+                }
+                Err(e) => app.status_hint = Some(e),
+            }
+        } else if let Err(e) = app.browser.create_tab(Some(&home)) {
             app.status_hint = Some(e);
         }
         app.zoom.insert(app.browser.active, 1.0);

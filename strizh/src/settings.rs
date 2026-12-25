@@ -149,6 +149,8 @@ pub struct Settings {
     pub compact_tabs: bool,
     /// Боковая панель закладок слева.
     pub sidebar_left: bool,
+    /// Ревизия оформления: по ней применяются миграции внешнего вида.
+    pub ui_rev: u32,
 }
 
 impl Default for Settings {
@@ -157,7 +159,7 @@ impl Default for Settings {
             version: SETTINGS_VERSION,
             home_page: "https://duckduckgo.com".to_string(),
             search_template: "https://duckduckgo.com/?q={q}".to_string(),
-            theme: ThemeMode::System,
+            theme: ThemeMode::Light,
             accent_color: "#1a73e8".to_string(),
             dark_mode: DarkMode::System,
             adblock_enabled: true,
@@ -186,6 +188,7 @@ impl Default for Settings {
             ntp_shortcuts: true,
             compact_tabs: false,
             sidebar_left: false,
+            ui_rev: UI_REV,
         }
     }
 }
@@ -201,8 +204,24 @@ impl Settings {
         if self.search_template.trim().is_empty() {
             self.search_template = "https://duckduckgo.com/?q={q}".to_string();
         }
+        if self.ui_rev < UI_REV {
+            // Оболочка в стиле макета: светлые панели, полоса закладок,
+            // стартовая страница — новая вкладка Стрижа.
+            self.modern_chrome = true;
+            self.bookmarks_bar = true;
+            if self.home_page.trim().is_empty()
+                || self.home_page.contains("duckduckgo.com")
+                || self.home_page.contains("google.com")
+            {
+                self.home_page = NEWTAB_URL.to_string();
+            }
+            if self.ui_rev < 2 {
+                self.theme = ThemeMode::Light;
+            }
+            self.ui_rev = UI_REV;
+        }
         if self.home_page.trim().is_empty() {
-            self.home_page = "https://duckduckgo.com".to_string();
+            self.home_page = NEWTAB_URL.to_string();
         }
         if self.unload_after_minutes == 0 {
             self.unload_after_minutes = 30;
@@ -219,6 +238,11 @@ impl Settings {
         Ok(settings.migrated())
     }
 }
+
+/// Текущая ревизия оформления (увеличивается при смене облика оболочки).
+pub const UI_REV: u32 = 2;
+/// Служебный адрес новой вкладки Стрижа.
+pub const NEWTAB_URL: &str = "strizh://newtab";
 
 /// Глобальный снимок настроек для обработчиков WebView2 (UI-поток).
 /// Основной экземпляр живёт в `Browser`; здесь — копия для подтверждений
