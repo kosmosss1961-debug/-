@@ -116,6 +116,10 @@ const CMD_MENU: u16 = 52; // меню «⋮» на панели инструме
 const CMD_THEME_LIGHT: u16 = 53; // светлая оболочка
 const CMD_THEME_DARK: u16 = 54; // тёмная оболочка
 const CMD_AVATAR: u16 = 55; // круглый «аватар» профиля на панели
+const CMD_PANEL: u16 = 56; // панель оформления справа («Настроить Стриж»)
+const CMD_PANEL_CLOSE: u16 = 57; // закрыть панель оформления
+const CMD_WP_BASE: u16 = 70; // обои новой вкладки (70..=73)
+const CMD_SWATCH_BASE: u16 = 75; // цветовые схемы (75..=79)
 const CMD_SB_OPEN: u16 = 800; // панель: открыть выделенную закладку
 const CMD_SB_DELETE: u16 = 801; // панель: удалить выделенную закладку
 const CMD_BM_OPEN: u16 = 600; // полоса закладок: открыть (600+i)
@@ -187,6 +191,11 @@ const IDC_STATUS: u16 = 211;
 const IDC_VIEWPORT: u16 = 212;
 const IDC_SIDEBAR: u16 = 213; // список закладок в боковой панели
 const IDC_SUGGEST: u16 = 214; // выпадающие подсказки адресной строки
+const IDC_PANEL: u16 = 215; // фон панели оформления
+const IDC_PANEL_TITLE: u16 = 216; // заголовок панели
+const IDC_PANEL_LBL_A: u16 = 217; // подпись «Цветовая схема»
+const IDC_PANEL_LBL_B: u16 = 218; // подпись «Обои новой вкладки»
+const IDC_PANEL_LBL_C: u16 = 219; // подпись «Интерфейс»
 
 /// Версия продукта — печатается в заголовке окна (чтобы отличать сборки).
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -910,6 +919,17 @@ struct App {
     suggest: HWND,
     /// URL-ы текущих подсказок (индекс = строка в suggest).
     suggest_items: Vec<String>,
+    /// Панель оформления справа: фон, элементы и их состав.
+    panel: HWND,
+    panel_visible: bool,
+    panel_title: HWND,
+    panel_labels: [HWND; 3],
+    panel_close: HWND,
+    panel_wallpapers: Vec<(u16, HWND)>,
+    panel_swatches: Vec<(u16, HWND)>,
+    panel_checks: Vec<(u16, HWND)>,
+    /// Все элементы панели — для показа/скрытия и цвета фона.
+    panel_ctrls: Vec<HWND>,
 }
 
 unsafe fn app_mut(hwnd: HWND) -> Option<&'static mut App> {
@@ -1246,7 +1266,25 @@ impl App {
             move_to(self.sidebar, 0, vy, side_w, (h - status_h - vy).max(80));
         }
 
-        move_to(self.viewport, side_w, vy, (w - side_w).max(100), (h - status_h - vy).max(50));
+        // Панель оформления справа (как в макете): сжимает область страницы.
+        let panel_w = if self.panel_visible && !fs { 320 } else { 0 };
+        if panel_w > 0 {
+            let ph = (h - status_h - vy).max(120);
+            self.layout_panel(w - panel_w, vy, panel_w, ph);
+        } else if !self.panel_ctrls.is_empty() {
+            for h in &self.panel_ctrls {
+                unsafe {
+                    let _ = ShowWindow(*h, SW_HIDE);
+                }
+            }
+        }
+        move_to(
+            self.viewport,
+            side_w,
+            vy,
+            (w - side_w - panel_w).max(100),
+            (h - status_h - vy).max(50),
+        );
         // Подсказки адресной строки прячем при любой переразметке.
         unsafe {
             let _ = ShowWindow(self.suggest, SW_HIDE);
@@ -1375,11 +1413,192 @@ impl App {
             mk(self, CMD_DEVTOOLS, "</>", false);
             mk(self, CMD_MEMORY, "RAM", false);
         }
-        // «Аватар» профиля и «⋮» — главное меню; всегда у правого края.
+        // Панель оформления, «аватар» профиля и «⋮» — у правого края.
+        mk(self, CMD_PANEL, "▤", false);
         mk(self, CMD_AVATAR, "", false);
         mk(self, CMD_MENU, "⋮", false);
         self.layout();
         self.update_zoom_label();
+    }
+
+    /// Создаёт элементы панели оформления (справа), как на макете Lumen.
+    fn build_panel(&mut self) {
+        let hwnd = self.hwnd;
+        let stat = |id: u16, text: &str, h: i32| {
+            ctrl(
+                hwnd,
+                w!("STATIC"),
+                id,
+                text,
+                Default::default(),
+                Default::default(),
+                0,
+                0,
+                280,
+                h,
+                false,
+            )
+        };
+        let flat = |app: &mut Self, id: u16, text: &str, w_px: i32, h_px: i32| {
+            let h = ctrl(
+                app.hwnd,
+                w!("BUTTON"),
+                id,
+                text,
+                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                Default::default(),
+                0,
+                0,
+                w_px,
+                h_px,
+                false,
+            );
+            unsafe {
+                let _ = SetWindowSubclass(h, Some(flat_btn_subclass), 1, app.hwnd.0 as usize);
+            }
+            h
+        };
+
+        self.panel = stat(IDC_PANEL, "", 400);
+        self.panel_ctrls.push(self.panel);
+        self.panel_title = stat(IDC_PANEL_TITLE, "Настроить Стриж", 22);
+        self.panel_ctrls.push(self.panel_title);
+        self.panel_labels = [
+            stat(IDC_PANEL_LBL_A, "Цветовая схема", 16),
+            stat(IDC_PANEL_LBL_B, "Обои новой вкладки", 16),
+            stat(IDC_PANEL_LBL_C, "Интерфейс", 16),
+        ];
+        for h in self.panel_labels {
+            self.panel_ctrls.push(h);
+        }
+        self.panel_close = flat(self, CMD_PANEL_CLOSE, "✕", 24, 24);
+        self.panel_ctrls.push(self.panel_close);
+        for (i, c) in ACCENT_PALETTE.iter().enumerate() {
+            let _ = c;
+            let h = flat(self, CMD_SWATCH_BASE + i as u16, "", 30, 30);
+            self.panel_ctrls.push(h);
+            self.panel_swatches.push((CMD_SWATCH_BASE + i as u16, h));
+        }
+        for (i, (key, name)) in NTP_WALLPAPERS.iter().enumerate() {
+            let _ = key;
+            let h = flat(self, CMD_WP_BASE + i as u16, name, 130, 26);
+            self.panel_ctrls.push(h);
+            self.panel_wallpapers.push((CMD_WP_BASE + i as u16, h));
+        }
+        for (id, text) in [
+            (CMD_BOOKMARK_BAR, "Панель закладок"),
+            (CMD_COMPACT_TABS, "Компактные вкладки"),
+            (CMD_NTP_SHORTCUTS, "Ярлыки на новой вкладке"),
+            (CMD_SIDEBAR, "Панель слева"),
+        ] {
+            let h = ctrl(
+                hwnd,
+                w!("BUTTON"),
+                id,
+                text,
+                WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                Default::default(),
+                0,
+                0,
+                260,
+                22,
+                false,
+            );
+            self.panel_ctrls.push(h);
+            self.panel_checks.push((id, h));
+        }
+        self.sync_panel();
+    }
+
+    /// Показывает/прячет элементы панели и обновляет её состояние.
+    fn sync_panel(&mut self) {
+        let vis = self.panel_visible && !self.fullscreen;
+        for h in &self.panel_ctrls {
+            if h.0.is_null() {
+                continue;
+            }
+            unsafe {
+                let _ = ShowWindow(*h, if vis { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+        let wall = self.settings.ntp_wallpaper.clone();
+        for (i, (_, h)) in self.panel_wallpapers.iter().enumerate() {
+            if h.0.is_null() {
+                continue;
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(*h), None, true);
+            }
+            let _ = i;
+            let _ = &wall;
+        }
+        let checks = [
+            (CMD_BOOKMARK_BAR, self.settings.bookmarks_bar),
+            (CMD_COMPACT_TABS, self.settings.compact_tabs),
+            (CMD_NTP_SHORTCUTS, self.settings.ntp_shortcuts),
+            (CMD_SIDEBAR, self.settings.sidebar_left),
+        ];
+        for (id, on) in checks {
+            if let Some((_, h)) = self.panel_checks.iter().find(|(c, _)| *c == id) {
+                unsafe {
+                    let _ = SendMessageW(
+                        *h,
+                        BM_SETCHECK,
+                        Some(WPARAM(if on { BST_CHECKED.0 } else { 0 })),
+                        None,
+                    );
+                }
+            }
+        }
+        for (_, h) in &self.panel_swatches {
+            unsafe {
+                let _ = InvalidateRect(Some(*h), None, true);
+            }
+        }
+        for (_, h) in &self.panel_wallpapers {
+            unsafe {
+                let _ = InvalidateRect(Some(*h), None, true);
+            }
+        }
+        if !self.panel.0.is_null() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.panel), None, true);
+            }
+        }
+    }
+
+    /// Разметка панели оформления при её видимости.
+    fn layout_panel(&mut self, px: i32, py: i32, pw: i32, ph: i32) {
+        let x0 = px + 22;
+        let cw = (pw - 44).max(120);
+        let mut y = py + 14;
+        move_to(self.panel, px, py, pw, ph);
+        move_to(self.panel_title, x0, y, (cw - 40).max(60), 22);
+        move_to(self.panel_close, px + pw - 36, y, 24, 22);
+        y += 40;
+        move_to(self.panel_labels[0], x0, y, cw, 16);
+        y += 22;
+        let mut sx = x0;
+        for (_, h) in &self.panel_swatches {
+            move_to(*h, sx, y, 30, 30);
+            sx += 36;
+        }
+        y += 46;
+        move_to(self.panel_labels[1], x0, y, cw, 16);
+        y += 22;
+        let half = (cw - 8) / 2;
+        for (i, (_, h)) in self.panel_wallpapers.iter().enumerate() {
+            let cx = if i % 2 == 0 { x0 } else { x0 + half + 8 };
+            move_to(*h, cx, y + (i as i32 / 2) * 32, half, 28);
+        }
+        y += 4 * 0;
+        y += 32 * 2 + 14;
+        move_to(self.panel_labels[2], x0, y, cw, 16);
+        y += 22;
+        for (_, h) in &self.panel_checks {
+            move_to(*h, x0, y, cw, 22);
+            y += 26;
+        }
     }
 
     fn rebuild_accel(&mut self) {
@@ -1676,6 +1895,52 @@ impl App {
             CMD_FULLSCREEN => self.toggle_fullscreen(),
             CMD_MENU => self.show_main_menu(),
             CMD_AVATAR => self.show_profile_menu(),
+            CMD_PANEL => {
+                self.panel_visible = !self.panel_visible;
+                self.sync_panel();
+                self.layout();
+                self.status_hint = Some(if self.panel_visible {
+                    "Панель «Настроить Стриж» открыта".into()
+                } else {
+                    "Панель оформления скрыта".into()
+                });
+                self.update_status();
+            }
+            CMD_PANEL_CLOSE => {
+                self.panel_visible = false;
+                self.sync_panel();
+                self.layout();
+            }
+            CMD_WP_BASE..=CMD_WP_BASE + 3 => {
+                let idx = (id - CMD_WP_BASE) as usize;
+                if let Some((key, name)) = NTP_WALLPAPERS.get(idx) {
+                    self.settings.ntp_wallpaper = (*key).to_string();
+                    self.persist_settings();
+                    self.refresh_ntp_if_open();
+                    self.sync_panel();
+                    self.status_hint = Some(format!("Обои новой вкладки: {name}"));
+                    self.update_status();
+                }
+            }
+            CMD_SWATCH_BASE..=CMD_SWATCH_BASE + 4 => {
+                let idx = (id - CMD_SWATCH_BASE) as usize;
+                if let Some(color) = ACCENT_PALETTE.get(idx) {
+                    self.settings.accent_color = (*color).to_string();
+                    let accent = parse_accent(&self.settings.accent_color);
+                    let new_brush = unsafe { CreateSolidBrush(accent) };
+                    let old = std::mem::replace(&mut self.accent_brush, new_brush);
+                    unsafe {
+                        let _ = DeleteObject(HGDIOBJ(old.0));
+                    }
+                    self.accent = accent;
+                    self.persist_settings();
+                    self.apply_theme();
+                    self.sync_panel();
+                    self.refresh_ntp_if_open();
+                    self.status_hint = Some(format!("Цветовая схема: {color}"));
+                    self.update_status();
+                }
+            }
             CMD_THEME_LIGHT | CMD_THEME_DARK => {
                 self.settings.theme = if id == CMD_THEME_LIGHT {
                     ThemeMode::Light
@@ -2228,7 +2493,7 @@ footer .cfg:hover{{background:rgba(255,255,255,.26)}}
 </form>
 <div id="tiles">{tiles_html}</div>
 </main>
-<footer><span>Фон: {wp_name}</span><a class="cfg" href="strizh://settings">⚙ Настроить Стриж</a></footer>
+<footer><span>Фон: {wp_name}</span><a class="cfg" href="strizh://appearance">⚙ Настроить Стриж</a></footer>
 </div>
 </body></html>"#,
             wp_css = wp_css,
@@ -2259,6 +2524,7 @@ footer .cfg:hover{{background:rgba(255,255,255,.26)}}
                 }
             }
             "settings" => self.dispatch(CMD_SETTINGS),
+            "appearance" => self.dispatch(CMD_PANEL),
             "bookmarks" => self.dispatch(CMD_BOOKMARKS),
             "history" => self.dispatch(CMD_HISTORY),
             "extensions" => self.dispatch(CMD_EXTFOLDER),
@@ -2437,6 +2703,24 @@ footer .cfg:hover{{background:rgba(255,255,255,.26)}}
         self.update_timer();
         self.sync_menu_checks();
         self.update_status();
+    }
+
+    /// Обновляет страницу новой вкладки, если она сейчас открыта.
+    fn refresh_ntp_if_open(&mut self) {
+        let open = self
+            .browser
+            .active_tab()
+            .map(|t| t.source == "strizh://newtab")
+            .unwrap_or(false);
+        if !open {
+            return;
+        }
+        let html = self.ntp_html();
+        let a = self.browser.active;
+        if let Err(e) = self.browser.show_ntp(a, &html) {
+            self.status_hint = Some(e);
+        }
+        self.refresh_tab_views();
     }
 
     /// Меню «аватара»: быстрый доступ к профилю и его данным.
@@ -3289,6 +3573,14 @@ unsafe extern "system" fn main_wnd_proc(
                     return LRESULT(app.accent_brush.0 as isize);
                 }
             } else if let Some(app) = app_mut(hwnd) {
+                if app.panel_ctrls.contains(&child) {
+                    // Панель оформления — светлая, как панель инструментов.
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    let _ = SetBkColor(hdc, pal().toolbar);
+                    let _ = SetTextColor(hdc, pal().text);
+                    let _ = SetBkMode(hdc, TRANSPARENT);
+                    return LRESULT(app.toolbar_brush.0 as isize);
+                }
                 if app.settings.modern_chrome {
                     // Надписи оболочки (масштаб и др.) на тёмном фоне.
                     let hdc = HDC(wparam.0 as *mut c_void);
@@ -3706,6 +3998,42 @@ unsafe extern "system" fn sidebar_subclass(
 /// Отрисовка owner-draw кнопки оболочки (WM_DRAWITEM).
 unsafe fn draw_flat_button(app: &App, di: &DRAWITEMSTRUCT) {
     let hdc = di.hDC;
+    // Кружки цветовых схем на панели оформления.
+    if (CMD_SWATCH_BASE..=CMD_SWATCH_BASE + 4).contains(&(di.CtlID as u16)) {
+        let idx = (di.CtlID as u16 - CMD_SWATCH_BASE) as usize;
+        let color = ACCENT_PALETTE
+            .get(idx)
+            .map(|c| parse_accent(c))
+            .unwrap_or(app.accent);
+        let r = di.rcItem;
+        let d = (r.bottom - r.top).min(r.right - r.left) - 8;
+        let cx = (r.left + r.right) / 2;
+        let cy = (r.top + r.bottom) / 2;
+        let bg = CreateSolidBrush(pal().toolbar);
+        let _ = FillRect(hdc, &r, bg);
+        let _ = DeleteObject(HGDIOBJ(bg.0));
+        let br = CreateSolidBrush(color);
+        let pen = CreatePen(PS_SOLID, 1, color);
+        let old_br = SelectObject(hdc, HGDIOBJ(br.0));
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = Ellipse(hdc, cx - d / 2, cy - d / 2, cx + d / 2, cy + d / 2);
+        let _ = SelectObject(hdc, old_br);
+        let _ = SelectObject(hdc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(br.0));
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        // Текущая схема обведена акцентным кольцом.
+        if color.0 == app.accent.0 {
+            let ring = CreatePen(PS_SOLID, 2, app.accent);
+            let old_pen = SelectObject(hdc, HGDIOBJ(ring.0));
+            let old_br = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            let r0 = d / 2 + 4;
+            let _ = Ellipse(hdc, cx - r0, cy - r0, cx + r0, cy + r0);
+            let _ = SelectObject(hdc, old_br);
+            let _ = SelectObject(hdc, old_pen);
+            let _ = DeleteObject(HGDIOBJ(ring.0));
+        }
+        return;
+    }
     // «Аватар» профиля: кружок акцентного цвета с буквой.
     if di.CtlID as u16 == CMD_AVATAR {
         let r = di.rcItem;
@@ -3763,6 +4091,13 @@ unsafe fn draw_flat_button(app: &App, di: &DRAWITEMSTRUCT) {
     } else {
         (pal().chrome, pal().text)
     };
+    // Название текущих обоев подсвечивается акцентом.
+    let cur_wallpaper = (CMD_WP_BASE..=CMD_WP_BASE + 3).contains(&(di.CtlID as u16))
+        && NTP_WALLPAPERS
+            .get((di.CtlID as u16 - CMD_WP_BASE) as usize)
+            .map(|(k, _)| *k == app.settings.ntp_wallpaper)
+            .unwrap_or(false);
+    let fg = if cur_wallpaper { app.accent } else { fg };
     let br = CreateSolidBrush(bg);
     let _ = FillRect(hdc, &di.rcItem, br);
     let _ = DeleteObject(HGDIOBJ(br.0));
@@ -6300,6 +6635,15 @@ pub fn run(incognito: bool) -> Result<(), String> {
         sidebar,
         suggest,
         suggest_items: Vec::new(),
+        panel: null_hwnd(),
+        panel_visible: false,
+        panel_title: null_hwnd(),
+        panel_labels: [null_hwnd(); 3],
+        panel_close: null_hwnd(),
+        panel_wallpapers: Vec::new(),
+        panel_swatches: Vec::new(),
+        panel_checks: Vec::new(),
+        panel_ctrls: Vec::new(),
         toolbar_left: Vec::new(),
         toolbar_right: Vec::new(),
         tab_row_btns: Vec::new(),
@@ -6350,6 +6694,7 @@ pub fn run(incognito: bool) -> Result<(), String> {
         .rebuild_from_store(&app.store.borrow());
     app.rebuild_accel();
     app.rebuild_toolbar();
+    app.build_panel();
     app.rebuild_bookmark_bar();
     app.toggle_sidebar();
     app.apply_theme();
