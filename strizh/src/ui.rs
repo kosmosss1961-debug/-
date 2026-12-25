@@ -120,6 +120,8 @@ const CMD_PANEL: u16 = 56; // панель оформления справа («
 const CMD_PANEL_CLOSE: u16 = 57; // закрыть панель оформления
 const CMD_WP_BASE: u16 = 70; // обои новой вкладки (70..=73)
 const CMD_SWATCH_BASE: u16 = 75; // цветовые схемы (75..=79)
+const CMD_WP_LAST: u16 = CMD_WP_BASE + 3; // последние обои
+const CMD_SWATCH_LAST: u16 = CMD_SWATCH_BASE + 4; // последняя схема
 const CMD_SB_OPEN: u16 = 800; // панель: открыть выделенную закладку
 const CMD_SB_DELETE: u16 = 801; // панель: удалить выделенную закладку
 const CMD_BM_OPEN: u16 = 600; // полоса закладок: открыть (600+i)
@@ -1544,7 +1546,7 @@ impl App {
                     let _ = SendMessageW(
                         *h,
                         BM_SETCHECK,
-                        Some(WPARAM(if on { BST_CHECKED.0 } else { 0 })),
+                        Some(WPARAM(if on { BST_CHECKED.0 as usize } else { 0 })),
                         None,
                     );
                 }
@@ -1911,7 +1913,7 @@ impl App {
                 self.sync_panel();
                 self.layout();
             }
-            CMD_WP_BASE..=CMD_WP_BASE + 3 => {
+            CMD_WP_BASE..=CMD_WP_LAST => {
                 let idx = (id - CMD_WP_BASE) as usize;
                 if let Some((key, name)) = NTP_WALLPAPERS.get(idx) {
                     self.settings.ntp_wallpaper = (*key).to_string();
@@ -1922,7 +1924,7 @@ impl App {
                     self.update_status();
                 }
             }
-            CMD_SWATCH_BASE..=CMD_SWATCH_BASE + 4 => {
+            CMD_SWATCH_BASE..=CMD_SWATCH_LAST => {
                 let idx = (id - CMD_SWATCH_BASE) as usize;
                 if let Some(color) = ACCENT_PALETTE.get(idx) {
                     self.settings.accent_color = (*color).to_string();
@@ -3999,7 +4001,7 @@ unsafe extern "system" fn sidebar_subclass(
 unsafe fn draw_flat_button(app: &App, di: &DRAWITEMSTRUCT) {
     let hdc = di.hDC;
     // Кружки цветовых схем на панели оформления.
-    if (CMD_SWATCH_BASE..=CMD_SWATCH_BASE + 4).contains(&(di.CtlID as u16)) {
+    if (CMD_SWATCH_BASE..=CMD_SWATCH_LAST).contains(&(di.CtlID as u16)) {
         let idx = (di.CtlID as u16 - CMD_SWATCH_BASE) as usize;
         let color = ACCENT_PALETTE
             .get(idx)
@@ -4092,7 +4094,7 @@ unsafe fn draw_flat_button(app: &App, di: &DRAWITEMSTRUCT) {
         (pal().chrome, pal().text)
     };
     // Название текущих обоев подсвечивается акцентом.
-    let cur_wallpaper = (CMD_WP_BASE..=CMD_WP_BASE + 3).contains(&(di.CtlID as u16))
+    let cur_wallpaper = (CMD_WP_BASE..=CMD_WP_LAST).contains(&(di.CtlID as u16))
         && NTP_WALLPAPERS
             .get((di.CtlID as u16 - CMD_WP_BASE) as usize)
             .map(|(k, _)| *k == app.settings.ntp_wallpaper)
