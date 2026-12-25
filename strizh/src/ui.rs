@@ -40,7 +40,8 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::{
-    EM_SETSEL, BST_CHECKED, DRAWITEMSTRUCT, NMHDR, ODS_DISABLED, ODS_SELECTED, ODT_BUTTON,
+    EM_SETSEL, BST_CHECKED, DRAWITEMSTRUCT, NMHDR, ODS_DISABLED, ODS_SELECTED,
+    ODT_BUTTON,
     TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMRECT,
     TCM_GETITEMW, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, WM_MOUSELEAVE,
 };
@@ -114,6 +115,7 @@ const CMD_SIDEBAR: u16 = 51; // боковая панель закладок с�
 const CMD_MENU: u16 = 52; // меню «⋮» на панели инструментов
 const CMD_THEME_LIGHT: u16 = 53; // светлая оболочка
 const CMD_THEME_DARK: u16 = 54; // тёмная оболочка
+const CMD_AVATAR: u16 = 55; // круглый «аватар» профиля на панели
 const CMD_SB_OPEN: u16 = 800; // панель: открыть выделенную закладку
 const CMD_SB_DELETE: u16 = 801; // панель: удалить выделенную закладку
 const CMD_BM_OPEN: u16 = 600; // полоса закладок: открыть (600+i)
@@ -197,6 +199,15 @@ const WM_FILL_PASSWORD: u32 = WM_APP + 2; // «Заполнить на стра�
 static PENDING_FILL: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// Режим инкогнито текущего процесса: временный профиль, без истории.
 pub static INCOGNITO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Сообщения, которых нет в текущих привязках windows-rs.
+const EM_SETCUEBANNER_MSG: u32 = 0x1501; // подсказка в пустом поле ввода
+const TCM_SETPADDING_MSG: u32 = 0x1300 + 39; // внутренние отступы вкладок
+
+/// Текст-подсказка (cue banner) адресной строки; живёт всю программу.
+static CUE_ADDR: OnceLock<Vec<u16>> = OnceLock::new();
+/// Индекс вкладки под курсором (-1 — нет): подсветка при наведении.
+static TAB_HOT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 const TIMER_UNLOAD: usize = 1;
 const TIMER_SPINNER: usize = 2; // анимация индикатора загрузки (140 мс)
@@ -1364,7 +1375,8 @@ impl App {
             mk(self, CMD_DEVTOOLS, "</>", false);
             mk(self, CMD_MEMORY, "RAM", false);
         }
-        // «⋮» — главное меню; всегда крайняя справа.
+        // «Аватар» профиля и «⋮» — главное меню; всегда у правого края.
+        mk(self, CMD_AVATAR, "", false);
         mk(self, CMD_MENU, "⋮", false);
         self.layout();
         self.update_zoom_label();
@@ -1381,6 +1393,18 @@ impl App {
 
     fn sync_tabs(&self) {
         unsafe {
+            // Крупные вкладки-карточки: внутренние отступы текста.
+            let pad = if self.settings.compact_tabs {
+                (5i32 << 16) | 10i32
+            } else {
+                (8i32 << 16) | 14i32
+            };
+            SendMessageW(
+                self.tabs,
+                TCM_SETPADDING_MSG,
+                Some(WPARAM(0)),
+                Some(LPARAM(pad as isize)),
+            );
             SendMessageW(self.tabs, TCM_DELETEALLITEMS, None, None);
             for (i, t) in self.browser.tabs.iter().enumerate() {
                 let title = if t.title.is_empty() {
@@ -1651,6 +1675,7 @@ impl App {
             CMD_INCOGNITO => spawn_self(&["--incognito"]),
             CMD_FULLSCREEN => self.toggle_fullscreen(),
             CMD_MENU => self.show_main_menu(),
+            CMD_AVATAR => self.show_profile_menu(),
             CMD_THEME_LIGHT | CMD_THEME_DARK => {
                 self.settings.theme = if id == CMD_THEME_LIGHT {
                     ThemeMode::Light
@@ -2412,6 +2437,57 @@ footer .cfg:hover{{background:rgba(255,255,255,.26)}}
         self.update_timer();
         self.sync_menu_checks();
         self.update_status();
+    }
+
+    /// Меню «аватара»: быстрый доступ к профилю и его данным.
+    fn show_profile_menu(&mut self) {
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        unsafe {
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Профиль Стриж"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_BOOKMARKS as usize, w!("Закладки…"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_HISTORY as usize, w!("История…"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_PASSWORDS as usize, w!("Пароли…"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, w!("Настройки…"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_ABOUT as usize, w!("О программе…"));
+            let mut pt = POINT::default();
+            let mut found = false;
+            for (cmd, h) in &self.toolbar_right {
+                if *cmd == CMD_AVATAR {
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(*h, &mut rc);
+                    pt = POINT {
+                        x: rc.left,
+                        y: rc.bottom + 4,
+                    };
+                    found = true;
+                }
+            }
+            if !found {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(self.hwnd, &mut rc);
+                pt = POINT {
+                    x: rc.right - 90,
+                    y: rc.top + 90,
+                };
+            }
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                None,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            if cmd.0 != 0 {
+                self.dispatch(cmd.0 as u16);
+            }
+        }
     }
 
     /// Меню «⋮» на панели инструментов — заменяет классическую строку меню.
@@ -3333,6 +3409,46 @@ unsafe extern "system" fn tabs_subclass(
     _uid: usize,
     refdata: usize,
 ) -> LRESULT {
+    if msg == WM_MOUSEMOVE {
+        let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+        let count = SendMessageW(hwnd, TCM_GETITEMCOUNT, None, None).0 as i32;
+        let mut hot = -1i32;
+        for i in 0..count {
+            let mut rc_i = RECT::default();
+            SendMessageW(
+                hwnd,
+                TCM_GETITEMRECT,
+                Some(WPARAM(i as usize)),
+                Some(LPARAM(&mut rc_i as *mut RECT as isize)),
+            );
+            if x >= rc_i.left && x < rc_i.right && y >= rc_i.top && y < rc_i.bottom {
+                hot = i;
+                break;
+            }
+        }
+        if TAB_HOT.swap(hot, std::sync::atomic::Ordering::Relaxed) != hot {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+        }
+        return DefSubclassProc(hwnd, msg, wparam, lparam);
+    }
+    if msg == WM_MOUSELEAVE {
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if TAB_HOT.swap(-1, std::sync::atomic::Ordering::Relaxed) != -1 {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        return DefSubclassProc(hwnd, msg, wparam, lparam);
+    }
     if msg == WM_PAINT {
         let main = HWND(refdata as *mut c_void);
         let modern = app_mut(main).map(|a| a.settings.modern_chrome).unwrap_or(false);
@@ -3359,6 +3475,23 @@ unsafe extern "system" fn tabs_subclass(
                     continue;
                 }
                 let active = i == sel;
+                if !active && TAB_HOT.load(std::sync::atomic::Ordering::Relaxed) == i as i32 {
+                    if app_mut(main).is_some() {
+                        let br = CreateSolidBrush(pal().hover);
+                        let old_br = SelectObject(hdc, HGDIOBJ(br.0));
+                        let _ = RoundRect(
+                            hdc,
+                            rc_i.left + 2,
+                            rc_i.top,
+                            rc_i.right - 4,
+                            rc_i.bottom + 2,
+                            10,
+                            10,
+                        );
+                        let _ = SelectObject(hdc, old_br);
+                        let _ = DeleteObject(HGDIOBJ(br.0));
+                    }
+                }
                 if active {
                     if let Some(a) = app_mut(main) {
                         let old_br = SelectObject(hdc, HGDIOBJ(a.tab_brush.0));
@@ -3573,6 +3706,40 @@ unsafe extern "system" fn sidebar_subclass(
 /// Отрисовка owner-draw кнопки оболочки (WM_DRAWITEM).
 unsafe fn draw_flat_button(app: &App, di: &DRAWITEMSTRUCT) {
     let hdc = di.hDC;
+    // «Аватар» профиля: кружок акцентного цвета с буквой.
+    if di.CtlID as u16 == CMD_AVATAR {
+        let r = di.rcItem;
+        let d = (r.bottom - r.top).min(r.right - r.left) - 4;
+        let cx = (r.left + r.right) / 2;
+        let cy = (r.top + r.bottom) / 2;
+        let br = CreateSolidBrush(app.accent);
+        let pen = CreatePen(PS_SOLID, 1, app.accent);
+        let old_br = SelectObject(hdc, HGDIOBJ(br.0));
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = Ellipse(hdc, cx - d / 2, cy - d / 2, cx + d / 2, cy + d / 2);
+        let _ = SelectObject(hdc, old_br);
+        let _ = SelectObject(hdc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(br.0));
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let mut text: Vec<u16> = "С".encode_utf16().collect();
+        let mut rc = RECT {
+            left: cx - d / 2,
+            top: cy - d / 2,
+            right: cx + d / 2,
+            bottom: cy + d / 2,
+        };
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+        let old = SelectObject(hdc, ui_font());
+        let _ = DrawTextW(
+            hdc,
+            &mut text,
+            &mut rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let _ = SelectObject(hdc, old);
+        return;
+    }
     let selected = di.itemState.0 & ODS_SELECTED.0 != 0;
     let disabled = di.itemState.0 & ODS_DISABLED.0 != 0;
     let hovered = GetWindowLongPtrW(di.hwndItem, GWLP_USERDATA) != 0;
@@ -6076,6 +6243,19 @@ pub fn run(incognito: bool) -> Result<(), String> {
         .unwrap_or_else(|_| null_hwnd())
     };
     unsafe {
+        // Подсказка внутри пустой адресной строки — как в макете.
+        let cue = CUE_ADDR.get_or_init(|| {
+            "Поиск в Стриже или введите адрес"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect()
+        });
+        let _ = SendMessageW(
+            addr,
+            EM_SETCUEBANNER_MSG,
+            Some(WPARAM(1)),
+            Some(LPARAM(cue.as_ptr() as isize)),
+        );
         let _ = SetWindowSubclass(addr, Some(addr_subclass), 1, hwnd.0 as usize);
         let _ = SetWindowSubclass(find_edit, Some(find_subclass), 2, hwnd.0 as usize);
         let _ = SetWindowSubclass(tabs, Some(tabs_subclass), 3, hwnd.0 as usize);
